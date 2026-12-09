@@ -4,17 +4,19 @@ Watchtower is an experimental control plane for autonomous-agent actions. It mak
 
 ## What works now
 
-`ControlledRuntime` mediates selected local filesystem and process requests in a dedicated temporary workspace. It resolves paths before acting, blocks absolute paths and traversal outside that workspace, rejects `~` credential paths, and starts only the approved `git` and `pytest` commands. A blocked mediated request is not opened or executed: its audit event reports `BLOCK`, `BLOCKED_AT_RUNTIME`, and `DENIED`.
+`ControlledRuntime` mediates bounded file operations in a task directory. Runtime requests pass through one authorization gateway that requires an active task-scoped policy version and explicit task permission for the exact file path. Directory-descriptor traversal with `O_NOFOLLOW` and atomic file replacement prevent symlink traversal during file operations. All process execution is disabled until a separately provisioned and tested sandbox exists.
 
-The **LIVE RUNTIME** UI calls this endpoint. The **Policy Simulation Lab** calls the in-memory policy engine only; it is not host-level enforcement.
+The runtime UI calls the authenticated API. The **Policy Simulation Lab** remains separate and is not host-level enforcement.
 
 ## Run locally
 
+Use PostgreSQL and configure the database, email delivery, bootstrap, and application secrets from `.env.example`. See [Phase 1 deployment and operations](docs/phase1-deployment.md) for runtime and migration roles, grants, first-owner bootstrap, and the PostgreSQL test database setup.
+
 ```bash
-cd /Users/apple/Desktop/watchtower
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
+python -m alembic upgrade head
 python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
 ```
 
@@ -22,20 +24,16 @@ Open http://127.0.0.1:8000. Run tests with `python -m pytest -q`.
 
 ## Runtime proof
 
-```bash
-curl -X POST http://127.0.0.1:8000/api/runtime/actions \
-  -H 'content-type: application/json' \
-  -d '{"operation":"read","target":"../../outside"}'
-```
+Runtime actions now require a verified human session, workspace membership, CSRF validation, and an active agent/task. The UI uses the authenticated API after the first workspace owner has been bootstrapped.
 
-The response is a real mediated denial: `policy_decision: BLOCK`, `enforcement_status: BLOCKED_AT_RUNTIME`, and `actual_result: DENIED`.
+An allowed file operation is executed through the task-scoped runtime adapter. A denied request is stopped before dispatch and records `NOT_EXECUTED`. A review request is durably recorded as `PENDING_APPROVAL`; no approval or execution is simulated.
 
 ## Free and Cloud
 
-The MVP tracks up to 100 web runtime-action requests in memory. Once reached, the web endpoint returns 429; direct local/open-source `ControlledRuntime` usage remains available. Cloud Early Access stores name, work email, company, and use case only in memory and is not publicly listed; records disappear at restart.
+Human users, sessions, workspaces, memberships, agents, tasks, policies, policy versions, and audit events are stored in PostgreSQL. Cloud Early Access remains an existing in-memory signup flow and is not part of the Phase 1 identity/persistence foundation.
 
 Watchtower Cloud is planned, not available. Planned capabilities include centralized policies, persistent audit history, fleet management, team/RBAC, analytics, integrations, private deployment, and SSO/compliance.
 
 ## Limitations
 
-This is not a complete OS sandbox or production endpoint-security product. Enforcement applies only to operations mediated through `ControlledRuntime`; a hosted dashboard cannot secure a visitor's computer. Runtime/process policy is intentionally narrow, state is in memory, and the optional Linux namespace support is experimental.
+This is not a complete OS sandbox or production endpoint-security product. Process execution is disabled. Filesystem enforcement applies only to API operations mediated through the Watchtower gateway and does not constrain code running elsewhere on the host. The runtime uses exact allowed paths and a strict versioned policy document. Review requests are pending audit records; a human approval workflow, permission expansion, dynamic execution graphs, delegation, and agent credential issuance remain future work.

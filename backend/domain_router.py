@@ -1,0 +1,567 @@
+"""Persistent, workspace-scoped agent, task, policy, audit, and runtime APIs."""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from datetime import datetime, timezone
+from typing import Any
+from uuid import UUID, uuid4, uuid5, NAMESPACE_URL
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from sqlalchemy import select, func
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from .auth_service import Principal, get_current_principal, verify_csrf
+from .db import get_db, set_security_context
+from .db_models import Agent as AgentRecord, AuditEvent, Policy, PolicyVersion, Task
+from .domain_schemas import AgentCreate as AgentInput, PolicyCreate, PolicyVersionCreate, RuntimeAction, TaskCreate
+from .models import ActionRequest
+from .authorization_service import validate_policy_document
+from .execution_gateway import DispatchResult, dispatch_runtime_operation, evaluate_runtime_request
+from .workspace_service import add_human_audit, require_workspace
+
+router = APIRouter(prefix="/api/v1/workspaces/{workspace_id}", tags=["workspace-domain"])
+
+
+def _safe_audit_target(value: str) -> str:
+    """Keep useful target context while removing common inline credentials and PII."""
+    value = value[:2000]
+    value = re.sub(r"(?i)(password|passwd|token|secret|api[-_]?key|authorization)(\s*[:=]\s*)[^\s&,]+",
+                   r"\1\2[REDACTED]", value)
+    value = re.sub(r"(?i)bearer\s+[A-Za-z0-9._~+/-]+=*", "Bearer [REDACTED]", value)
+    value = re.sub(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", "[REDACTED_EMAIL]", value, flags=re.I)
+    value = re.sub(r"(https?://[^/?#\s]+)\?[^\s#]*", r"\1?[REDACTED]", value, flags=re.I)
+    return value
+
+
+def _agent_json(agent: AgentRecord, task: Task) -> dict[str, Any]:
+    authority = task.authority_context
+    return {
+        "id": str(agent.id), "workspace_id": str(agent.workspace_id), "name": agent.name,
+        "purpose": agent.purpose, "model": agent.model, "framework": agent.framework,
+        "task": task.description, "task_id": str(task.id), "status": agent.status,
+        "tools": authority.get("tools", []), "data": authority.get("data", []),
+        "permissions": authority.get("permissions", []), "limits": authority.get("limits", {}),
+        "allowed_paths": authority.get("allowed_paths", []),
+        "approval_requirements": authority.get("approval_requirements", ""),
+        "created_at": agent.created_at.isoformat(),
+    }
+
+
+def _get_agent_task(db: Session, workspace_id: UUID, agent_id: UUID, task_id: UUID) -> tuple[AgentRecord, Task]:
+    agent = db.scalar(select(AgentRecord).where(AgentRecord.workspace_id == workspace_id,
+                                                AgentRecord.id == agent_id))
+    task = db.scalar(select(Task).where(Task.workspace_id == workspace_id, Task.agent_id == agent_id,
+                                       Task.id == task_id, Task.status == "active"))
+    if agent is None or task is None or agent.status != "active":
+        raise HTTPException(status_code=404, detail="Agent or active task not found")
+    return agent, task
+
+
+def _record_event(db: Session, *, workspace_id: UUID, principal: Principal, agent_id: UUID,
+                  task_id: UUID | None, action: str, target: str, decision: str,
+                  enforcement: str, actual_result: str | None, reason: str,
+                  rule_id: str | None, details: dict[str, Any] | None = None,
+                  policy_version_id: UUID | None = None, event_type: str | None = None,
+                  correlation_id: UUID | None = None, parent_event_id: UUID | None = None,
+                  event_id: UUID | None = None) -> AuditEvent:
+    event = AuditEvent(
+        id=event_id or uuid4(), workspace_id=workspace_id, actor_user_id=principal.user.id,
+        actor_type="human", agent_id=agent_id, task_id=task_id,
+        event_type=event_type or ("runtime.authorization" if enforcement != "CONTROL_PLANE" else "authorization.decision"),
+        parent_event_id=parent_event_id,
+        action=action[:80], target=_safe_audit_target(target), decision=decision,
+        enforcement_status=enforcement, actual_result=actual_result,
+        policy_version_id=policy_version_id,
+        reason=reason[:4000], rule_id=rule_id, correlation_id=correlation_id or uuid4(),
+        details=details or {}, occurred_at=datetime.now(timezone.utc),
+    )
+    db.add(event)
+    return event
+
+
+def _review_details(content: str) -> dict[str, Any]:
+    raw = content.encode("utf-8")
+    return {"state": "pending", "request_sha256": hashlib.sha256(raw).hexdigest(),
+            "request_bytes": len(raw)}
+
+
+@router.get("/agents")
+def list_agents(workspace_id: UUID, principal: Principal = Depends(get_current_principal),
+                db: Session = Depends(get_db)):
+    require_workspace(db, principal, workspace_id, "agent:read")
+    rows = db.execute(select(AgentRecord, Task).join(Task, (Task.workspace_id == AgentRecord.workspace_id)
+                    & (Task.agent_id == AgentRecord.id)).where(AgentRecord.workspace_id == workspace_id,
+                    Task.status == "active").order_by(AgentRecord.created_at)).all()
+    return [_agent_json(agent, task) for agent, task in rows]
+
+
+@router.post("/agents", status_code=201)
+def create_agent(workspace_id: UUID, payload: AgentInput, request: Request,
+                 principal: Principal = Depends(get_current_principal), db: Session = Depends(get_db)):
+    verify_csrf(request, principal)
+    require_workspace(db, principal, workspace_id, "agent:create")
+    agent = AgentRecord(id=uuid4(), workspace_id=workspace_id, created_by_user_id=principal.user.id,
+                        name=payload.name, purpose=payload.purpose, model=payload.model,
+                        framework=payload.framework, status="active", metadata_json={})
+    task = Task(id=uuid4(), workspace_id=workspace_id, agent_id=agent.id,
+                created_by_user_id=principal.user.id, name=payload.name[:160], description=payload.task,
+                        authority_context={"tools": payload.tools, "data": payload.data,
+                                   "permissions": payload.permissions, "limits": payload.limits,
+                                   "allowed_paths": payload.allowed_paths or payload.data,
+                                   "approval_requirements": payload.approval_requirements}, status="active")
+    db.add_all([agent, task])
+    add_human_audit(db, workspace_id=workspace_id, user_id=principal.user.id,
+                    action="agent.create", target=str(agent.id), reason="Workspace agent and task created",
+                    result="AGENT_CREATED", event_type="agent.created")
+    db.commit()
+    return _agent_json(agent, task)
+
+
+@router.post("/agents/{agent_id}/revoke")
+def revoke_agent(workspace_id: UUID, agent_id: UUID, request: Request,
+                 principal: Principal = Depends(get_current_principal), db: Session = Depends(get_db)):
+    verify_csrf(request, principal)
+    require_workspace(db, principal, workspace_id, "agent:manage")
+    agent = db.scalar(select(AgentRecord).where(
+        AgentRecord.workspace_id == workspace_id, AgentRecord.id == agent_id,
+    ).with_for_update())
+    if agent is None:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    agent.status = "disabled"
+    add_human_audit(db, workspace_id=workspace_id, user_id=principal.user.id,
+                    action="agent.revoke", target=str(agent_id), reason="Agent authority was revoked",
+                    result="AGENT_DISABLED", event_type="agent.revoked")
+    db.commit()
+    return {"agent_id": str(agent_id), "status": agent.status}
+
+
+@router.get("/agents/{agent_id}")
+def get_agent(workspace_id: UUID, agent_id: UUID, principal: Principal = Depends(get_current_principal),
+              db: Session = Depends(get_db)):
+    require_workspace(db, principal, workspace_id, "agent:read")
+    row = db.execute(select(AgentRecord, Task).join(Task, (Task.workspace_id == AgentRecord.workspace_id)
+                       & (Task.agent_id == AgentRecord.id)).where(AgentRecord.workspace_id == workspace_id,
+                       AgentRecord.id == agent_id, Task.status == "active").order_by(Task.created_at.desc()).limit(1)).first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    return _agent_json(*row)
+
+
+@router.get("/tasks")
+def list_tasks(workspace_id: UUID, principal: Principal = Depends(get_current_principal),
+               db: Session = Depends(get_db)):
+    require_workspace(db, principal, workspace_id, "task:read")
+    rows = db.scalars(select(Task).where(Task.workspace_id == workspace_id).order_by(Task.created_at)).all()
+    return [{"id": str(t.id), "agent_id": str(t.agent_id), "name": t.name, "description": t.description,
+             "authority_context": t.authority_context, "status": t.status, "created_at": t.created_at.isoformat()}
+            for t in rows]
+
+
+@router.post("/agents/{agent_id}/tasks", status_code=201)
+def create_task(workspace_id: UUID, agent_id: UUID, payload: TaskCreate, request: Request,
+                principal: Principal = Depends(get_current_principal), db: Session = Depends(get_db)):
+    verify_csrf(request, principal)
+    require_workspace(db, principal, workspace_id, "task:create")
+    agent = db.scalar(select(AgentRecord).where(AgentRecord.workspace_id == workspace_id,
+                                               AgentRecord.id == agent_id, AgentRecord.status == "active"))
+    if agent is None:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    task = Task(id=uuid4(), workspace_id=workspace_id, agent_id=agent_id,
+                created_by_user_id=principal.user.id, name=payload.name,
+                description=payload.description, authority_context=payload.authority_context,
+                status="active")
+    db.add(task)
+    add_human_audit(db, workspace_id=workspace_id, user_id=principal.user.id,
+                    action="task.create", target=str(task.id), reason="Agent task authority context created",
+                    result="TASK_CREATED", event_type="task.created")
+    db.commit()
+    return {"id": str(task.id), "agent_id": str(agent_id), "name": task.name,
+            "description": task.description, "authority_context": task.authority_context,
+            "status": task.status, "created_at": task.created_at.isoformat()}
+
+
+@router.post("/tasks/{task_id}/revoke")
+def revoke_task(workspace_id: UUID, task_id: UUID, request: Request,
+                principal: Principal = Depends(get_current_principal), db: Session = Depends(get_db)):
+    verify_csrf(request, principal)
+    require_workspace(db, principal, workspace_id, "task:manage")
+    task = db.scalar(select(Task).where(
+        Task.workspace_id == workspace_id, Task.id == task_id,
+    ).with_for_update())
+    if task is None:
+        raise HTTPException(status_code=404, detail="Task not found")
+    task.status = "cancelled"
+    add_human_audit(db, workspace_id=workspace_id, user_id=principal.user.id,
+                    action="task.revoke", target=str(task_id), reason="Task authority was revoked",
+                    result="TASK_CANCELLED", event_type="task.revoked")
+    db.commit()
+    return {"task_id": str(task_id), "status": task.status}
+
+
+@router.get("/policies")
+def list_policies(workspace_id: UUID, principal: Principal = Depends(get_current_principal),
+                  db: Session = Depends(get_db)):
+    require_workspace(db, principal, workspace_id, "policy:read")
+    policies = db.scalars(select(Policy).where(Policy.workspace_id == workspace_id).order_by(Policy.created_at)).all()
+    return [{"id": str(p.id), "name": p.name, "description": p.description, "status": p.status,
+             "agent_id": str(p.agent_id) if p.agent_id else None, "task_id": str(p.task_id) if p.task_id else None,
+             "current_version_id": str(p.current_version_id) if p.current_version_id else None,
+             "created_at": p.created_at.isoformat()} for p in policies]
+
+
+@router.post("/policies", status_code=201)
+def create_policy(workspace_id: UUID, payload: PolicyCreate, request: Request,
+                  principal: Principal = Depends(get_current_principal), db: Session = Depends(get_db)):
+    verify_csrf(request, principal)
+    require_workspace(db, principal, workspace_id, "policy:manage")
+    try:
+        agent_id = UUID(payload.agent_id) if payload.agent_id else None
+        task_id = UUID(payload.task_id) if payload.task_id else None
+        validate_policy_document(payload.document)
+    except Exception:
+        # Keep policy validation errors generic; never echo attacker-controlled documents.
+        raise HTTPException(status_code=422, detail="Policy context or document is invalid") from None
+    if not agent_id or not task_id:
+        raise HTTPException(status_code=422, detail="Runtime policies must specify an agent and task")
+    task = db.scalar(select(Task).where(
+        Task.workspace_id == workspace_id, Task.agent_id == agent_id, Task.id == task_id,
+    ).with_for_update())
+    if task is None:
+        raise HTTPException(status_code=404, detail="Task not found")
+    active_policy = db.scalar(select(Policy.id).where(
+        Policy.workspace_id == workspace_id, Policy.agent_id == agent_id,
+        Policy.task_id == task_id, Policy.status == "active",
+    ).limit(1))
+    if active_policy is not None:
+        raise HTTPException(status_code=409, detail="This task already has an active policy")
+    policy_id, version_id = uuid4(), uuid4()
+    document_raw = json.dumps(payload.document, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    version = PolicyVersion(id=version_id, workspace_id=workspace_id, policy_id=policy_id,
+                            agent_id=agent_id, task_id=task_id, version=1, document=payload.document,
+                            checksum=hashlib.sha256(document_raw.encode("utf-8")).hexdigest(),
+                            created_by_user_id=principal.user.id)
+    record = Policy(id=policy_id, workspace_id=workspace_id, agent_id=agent_id, task_id=task_id,
+                    current_version_id=version_id, name=payload.name, description=payload.description,
+                    status="active", created_by_user_id=principal.user.id)
+    db.add_all([record, version])
+    add_human_audit(db, workspace_id=workspace_id, user_id=principal.user.id, action="policy.create",
+                    target=str(policy_id), reason="Version 1 of a workspace policy was created",
+                    result="POLICY_CREATED", event_type="policy.created")
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise HTTPException(status_code=422, detail="Policy context is invalid for this workspace") from None
+    return {"id": str(policy_id), "version_id": str(version_id), "version": 1, "name": payload.name,
+            "checksum": version.checksum}
+
+
+@router.get("/policies/{policy_id}/versions")
+def list_policy_versions(workspace_id: UUID, policy_id: UUID,
+                         principal: Principal = Depends(get_current_principal), db: Session = Depends(get_db)):
+    require_workspace(db, principal, workspace_id, "policy:read")
+    versions = db.scalars(select(PolicyVersion).where(PolicyVersion.workspace_id == workspace_id,
+                                PolicyVersion.policy_id == policy_id).order_by(PolicyVersion.version)).all()
+    if not versions:
+        raise HTTPException(status_code=404, detail="Policy not found")
+    return [{"id": str(v.id), "version": v.version, "document": v.document,
+             "checksum": v.checksum, "created_at": v.created_at.isoformat()} for v in versions]
+
+
+@router.post("/policies/{policy_id}/versions", status_code=201)
+def create_policy_version(workspace_id: UUID, policy_id: UUID, payload: PolicyVersionCreate,
+                          request: Request, principal: Principal = Depends(get_current_principal),
+                          db: Session = Depends(get_db)):
+    verify_csrf(request, principal)
+    require_workspace(db, principal, workspace_id, "policy:manage")
+    try:
+        validate_policy_document(payload.document)
+    except Exception:
+        raise HTTPException(status_code=422, detail="Policy document is invalid") from None
+    policy = db.scalar(select(Policy).where(Policy.workspace_id == workspace_id,
+                                            Policy.id == policy_id).with_for_update())
+    if policy is None:
+        raise HTTPException(status_code=404, detail="Policy not found")
+    latest = db.scalar(select(func.max(PolicyVersion.version)).where(
+        PolicyVersion.workspace_id == workspace_id, PolicyVersion.policy_id == policy_id)) or 0
+    next_version = latest + 1
+    version_id = uuid4()
+    document_raw = json.dumps(payload.document, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    version = PolicyVersion(id=version_id, workspace_id=workspace_id, policy_id=policy_id,
+                            agent_id=policy.agent_id, task_id=policy.task_id, version=next_version,
+                            document=payload.document,
+                            checksum=hashlib.sha256(document_raw.encode("utf-8")).hexdigest(),
+                            created_by_user_id=principal.user.id)
+    policy.current_version_id = version_id
+    db.add(version)
+    add_human_audit(db, workspace_id=workspace_id, user_id=principal.user.id, action="policy.version.create",
+                    target=str(policy_id), reason=f"Policy version {next_version} was created",
+                    result="POLICY_VERSION_CREATED", event_type="policy.version_created")
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Policy version could not be created") from None
+    return {"id": str(version_id), "policy_id": str(policy_id), "version": next_version,
+            "checksum": version.checksum}
+
+
+@router.post("/policies/{policy_id}/revoke")
+def revoke_policy(workspace_id: UUID, policy_id: UUID, request: Request,
+                  principal: Principal = Depends(get_current_principal), db: Session = Depends(get_db)):
+    verify_csrf(request, principal)
+    require_workspace(db, principal, workspace_id, "policy:manage")
+    policy = db.scalar(select(Policy).where(
+        Policy.workspace_id == workspace_id, Policy.id == policy_id,
+    ).with_for_update())
+    if policy is None:
+        raise HTTPException(status_code=404, detail="Policy not found")
+    policy.status = "archived"
+    add_human_audit(db, workspace_id=workspace_id, user_id=principal.user.id,
+                    action="policy.revoke", target=str(policy_id), reason="Policy authority was revoked",
+                    result="POLICY_ARCHIVED", event_type="policy.revoked")
+    db.commit()
+    return {"policy_id": str(policy_id), "status": policy.status}
+
+
+@router.get("/audit-events")
+def list_audit_events(workspace_id: UUID, limit: int = 100,
+                      principal: Principal = Depends(get_current_principal), db: Session = Depends(get_db)):
+    require_workspace(db, principal, workspace_id, "audit:read")
+    limit = max(1, min(limit, 500))
+    rows = db.scalars(select(AuditEvent).where(AuditEvent.workspace_id == workspace_id)
+                      .order_by(AuditEvent.occurred_at.desc()).limit(limit)).all()
+    return [{"id": str(e.id), "timestamp": e.occurred_at.isoformat(), "actor_user_id": str(e.actor_user_id) if e.actor_user_id else None,
+             "actor_type": e.actor_type, "agent_id": str(e.agent_id) if e.agent_id else None,
+             "task_id": str(e.task_id) if e.task_id else None,
+             "parent_event_id": str(e.parent_event_id) if e.parent_event_id else None,
+             "correlation_id": str(e.correlation_id),
+             "policy_version_id": str(e.policy_version_id) if e.policy_version_id else None,
+             "event_type": e.event_type, "action": e.action, "target": e.target,
+             "decision": e.decision, "reason": e.reason, "rule": e.rule_id,
+             "enforcement_status": e.enforcement_status, "actual_result": e.actual_result,
+             "details": e.details} for e in rows]
+
+
+@router.post("/runtime/actions")
+def run_runtime_action(workspace_id: UUID, payload: RuntimeAction, request: Request,
+                       principal: Principal = Depends(get_current_principal), db: Session = Depends(get_db)):
+    verify_csrf(request, principal)
+    require_workspace(db, principal, workspace_id, "agent:use")
+    try:
+        agent_id, task_id = UUID(payload.agent_id), UUID(payload.task_id)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Agent and task identifiers must be UUIDs") from None
+    try:
+        expected_version_id = UUID(payload.policy_version_id) if payload.policy_version_id else None
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Policy version identifier must be a UUID") from None
+    target = payload.target or " ".join(payload.command)
+    try:
+        authorization = evaluate_runtime_request(db, principal, workspace_id, agent_id, task_id,
+                                                 payload.operation, target, expected_version_id)
+        correlation_id = uuid4()
+        auth_event = _record_event(
+            db, workspace_id=workspace_id, principal=principal, agent_id=agent_id,
+            task_id=task_id, action=payload.operation, target=target, decision=authorization.decision,
+            enforcement="AUTHORIZATION_GRANTED" if authorization.decision == "ALLOW"
+            else "PENDING_APPROVAL" if authorization.decision == "REVIEW" else "NOT_EXECUTED",
+            actual_result=None, reason=authorization.reason, rule_id=authorization.rule_id,
+            policy_version_id=authorization.policy_version_id,
+            event_type="runtime.authorization", correlation_id=correlation_id,
+        )
+        db.flush()
+        authorization_event_id = auth_event.id
+        if authorization.decision == "REVIEW":
+            review_event = _record_event(
+                db, workspace_id=workspace_id, principal=principal, agent_id=agent_id,
+                task_id=task_id, action=payload.operation, target=target, decision="REVIEW",
+                enforcement="PENDING_APPROVAL", actual_result=None,
+                reason="Persisted review request; no approval has been granted",
+                rule_id=authorization.rule_id, policy_version_id=authorization.policy_version_id,
+                event_type="authorization.review_requested", correlation_id=correlation_id,
+                parent_event_id=auth_event.id, details=_review_details(payload.content),
+            )
+            db.commit()
+            return {"id": str(review_event.id), "authorization_event_id": str(authorization_event_id),
+                    "timestamp": review_event.occurred_at.isoformat(), "agent_id": str(agent_id),
+                    "task_id": str(task_id), "action": payload.operation, "target": target,
+                    "decision": "REVIEW", "policy_decision": "REVIEW",
+                    "enforcement_status": "PENDING_APPROVAL", "actual_result": None,
+                    "reason": authorization.reason, "rule": authorization.rule_id or "review-required",
+                    "policy_version_id": str(authorization.policy_version_id)
+                    if authorization.policy_version_id else None}
+        if authorization.decision != "ALLOW":
+            db.commit()
+            return {"id": str(auth_event.id), "timestamp": auth_event.occurred_at.isoformat(),
+                    "agent_id": str(agent_id), "task_id": str(task_id), "action": payload.operation,
+                    "target": target, "decision": authorization.decision,
+                    "policy_decision": authorization.decision, "enforcement_status": "NOT_EXECUTED",
+                    "actual_result": None, "reason": authorization.reason,
+                    "rule": authorization.rule_id or "default-deny",
+                    "policy_version_id": str(authorization.policy_version_id)
+                    if authorization.policy_version_id else None}
+
+        attempt_event = _record_event(
+            db, workspace_id=workspace_id, principal=principal, agent_id=agent_id,
+            task_id=task_id, action=payload.operation, target=target, decision="ALLOW",
+            enforcement="DISPATCH_PENDING", actual_result=None,
+            reason="Authorized attempt persisted before dispatch", rule_id=authorization.rule_id,
+            policy_version_id=authorization.policy_version_id,
+            event_type="runtime.execution_attempt", correlation_id=correlation_id,
+            parent_event_id=auth_event.id, details=_review_details(payload.content),
+        )
+        attempt_event_id = attempt_event.id
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        raise HTTPException(status_code=503, detail="Authorization state is unavailable") from None
+
+    try:
+        result = dispatch_runtime_operation(db, principal, workspace_id, agent_id, task_id,
+                                            payload.operation, payload.target, payload.content,
+                                            payload.command, authorization.policy_version_id)
+    except SQLAlchemyError:
+        db.rollback()
+        # No runtime dispatch occurs until authorization queries complete. The
+        # durable attempt remains pending if this database is unavailable too.
+        raise HTTPException(status_code=503, detail="Authorization revalidation failed; attempt was not dispatched") from None
+    except HTTPException as exc:
+        db.rollback()
+        if exc.status_code not in {403, 404}:
+            raise
+        set_security_context(db, user_id=principal.user.id, workspace_id=workspace_id)
+        result = DispatchResult("BLOCK", "NOT_EXECUTED", None,
+                                "Authority was revoked or became unavailable before dispatch",
+                                None, authorization.policy_version_id)
+    except Exception:
+        db.rollback()
+        set_security_context(db, user_id=principal.user.id, workspace_id=workspace_id)
+        result = None
+
+    if result is None:
+        decision, enforcement, actual_result = "ALLOW", "OUTCOME_UNKNOWN", "UNCERTAIN"
+        reason, rule_id, output = "Runtime raised an unexpected error; outcome is uncertain", authorization.rule_id, ""
+        policy_version_id = authorization.policy_version_id
+    else:
+        decision, enforcement, actual_result = result.decision, result.enforcement_status, result.actual_result
+        reason, rule_id, output = result.reason, result.rule_id, result.output
+        policy_version_id = authorization.policy_version_id
+    outcome_id = uuid5(NAMESPACE_URL, "watchtower-runtime-outcome:" + str(attempt_event_id))
+    outcome = _record_event(
+        db, workspace_id=workspace_id, principal=principal, agent_id=agent_id,
+        task_id=task_id, action=payload.operation, target=target, decision=decision,
+        enforcement=enforcement, actual_result=actual_result, reason=reason, rule_id=rule_id,
+        policy_version_id=policy_version_id, event_type="runtime.execution_outcome",
+        correlation_id=correlation_id, parent_event_id=attempt_event_id, event_id=outcome_id,
+        details={"revalidated_policy_version_id": str(result.policy_version_id)
+                 if result and result.policy_version_id else None},
+    )
+    try:
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        # The persisted attempt remains DISPATCH_PENDING and therefore uncertain.
+        # A reconciliation process can append a linked uncertain outcome later.
+        raise HTTPException(status_code=503, detail="Execution outcome is uncertain; attempt remains pending") from None
+    return {"id": str(outcome.id), "attempt_id": str(attempt_event_id),
+            "authorization_event_id": str(authorization_event_id), "timestamp": outcome.occurred_at.isoformat(),
+            "agent_id": str(agent_id), "task_id": str(task_id), "action": payload.operation,
+            "target": target, "decision": decision, "policy_decision": decision,
+            "enforcement_status": enforcement, "actual_result": actual_result,
+            "reason": reason, "rule": rule_id or "default-deny", "enforcement": enforcement,
+            "policy_version_id": str(policy_version_id) if policy_version_id else None,
+            "details": {"output": output}}
+
+
+@router.post("/authorization/decisions")
+def authorize_action(workspace_id: UUID, payload: ActionRequest, request: Request,
+                     principal: Principal = Depends(get_current_principal), db: Session = Depends(get_db)):
+    verify_csrf(request, principal)
+    require_workspace(db, principal, workspace_id, "agent:use")
+    try:
+        agent_id = UUID(payload.agent_id)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Agent identifier must be a UUID") from None
+    if not payload.task_id:
+        raise HTTPException(status_code=422, detail="Task-specific authorization requires a task identifier")
+    try:
+        task_id = UUID(payload.task_id)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Task identifier must be a UUID") from None
+    operation = payload.action.lower()
+    operation = {"edit": "write", "update": "write", "get": "read"}.get(operation, operation)
+    try:
+        result = evaluate_runtime_request(db, principal, workspace_id, agent_id, task_id,
+                                          operation, payload.target)
+    except SQLAlchemyError:
+        db.rollback()
+        raise HTTPException(status_code=503, detail="Authorization state is unavailable") from None
+    correlation_id = uuid4()
+    event = _record_event(db, workspace_id=workspace_id, principal=principal, agent_id=agent_id,
+                          task_id=task_id, action=payload.action, target=payload.target,
+                          decision=result.decision,
+                          enforcement="PENDING_APPROVAL" if result.decision == "REVIEW" else "NOT_EXECUTED",
+                          actual_result=None, reason=result.reason, rule_id=result.rule_id,
+                          policy_version_id=result.policy_version_id,
+                          event_type="authorization.decision", correlation_id=correlation_id)
+    db.flush()
+    review_event = None
+    if result.decision == "REVIEW":
+        review_event = _record_event(
+            db, workspace_id=workspace_id, principal=principal, agent_id=agent_id,
+            task_id=task_id, action=payload.action, target=payload.target, decision="REVIEW",
+            enforcement="PENDING_APPROVAL", actual_result=None,
+            reason="Persisted review request; no approval has been granted", rule_id=result.rule_id,
+            policy_version_id=result.policy_version_id, event_type="authorization.review_requested",
+            correlation_id=correlation_id, parent_event_id=event.id,
+            details=_review_details(payload.action + "\0" + payload.target),
+        )
+    db.commit()
+    return {"id": str(review_event.id if review_event else event.id),
+            "authorization_event_id": str(event.id), "timestamp": event.occurred_at.isoformat(), "agent_id": str(agent_id),
+            "action": payload.action, "task_id": str(task_id), "target": payload.target,
+            "decision": result.decision, "policy_decision": result.decision, "reason": result.reason,
+            "rule": result.rule_id or "default-deny",
+            "enforcement_status": "PENDING_APPROVAL" if result.decision == "REVIEW" else "NOT_EXECUTED",
+            "actual_result": None, "policy_version_id": str(result.policy_version_id) if result.policy_version_id else None}
+
+
+@router.get("/metrics")
+def workspace_metrics(workspace_id: UUID, principal: Principal = Depends(get_current_principal),
+                      db: Session = Depends(get_db)):
+    require_workspace(db, principal, workspace_id, "agent:read")
+    agents = db.scalar(select(func.count()).select_from(AgentRecord).where(
+        AgentRecord.workspace_id == workspace_id, AgentRecord.status == "active")) or 0
+    actions = db.scalar(select(func.count()).select_from(AuditEvent).where(
+        AuditEvent.workspace_id == workspace_id, AuditEvent.event_type == "runtime.execution_attempt")) or 0
+    allowed = db.scalar(select(func.count()).select_from(AuditEvent).where(
+        AuditEvent.workspace_id == workspace_id, AuditEvent.event_type == "runtime.execution_outcome",
+        AuditEvent.decision == "ALLOW")) or 0
+    blocked = db.scalar(select(func.count()).select_from(AuditEvent).where(
+        AuditEvent.workspace_id == workspace_id, AuditEvent.event_type == "runtime.authorization",
+        AuditEvent.decision == "BLOCK")) or 0
+    return {"agents_created": agents, "runtime_actions_attempted": actions,
+            "actions_allowed": allowed, "actions_blocked": blocked}
+
+
+@router.get("/authorization/reviews")
+def list_pending_reviews(workspace_id: UUID, limit: int = 100,
+                         principal: Principal = Depends(get_current_principal), db: Session = Depends(get_db)):
+    require_workspace(db, principal, workspace_id, "policy:read")
+    limit = max(1, min(limit, 500))
+    rows = db.scalars(select(AuditEvent).where(
+        AuditEvent.workspace_id == workspace_id,
+        AuditEvent.event_type == "authorization.review_requested",
+        AuditEvent.enforcement_status == "PENDING_APPROVAL",
+    ).order_by(AuditEvent.occurred_at.asc()).limit(limit)).all()
+    return [{"id": str(event.id), "authorization_event_id": str(event.parent_event_id),
+             "correlation_id": str(event.correlation_id), "agent_id": str(event.agent_id),
+             "task_id": str(event.task_id), "policy_version_id": str(event.policy_version_id),
+             "action": event.action, "target": event.target, "decision": event.decision,
+             "state": "pending", "reason": event.reason, "request_digest": event.details.get("request_sha256"),
+             "created_at": event.occurred_at.isoformat()} for event in rows]
+
