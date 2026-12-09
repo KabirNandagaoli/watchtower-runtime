@@ -24,7 +24,7 @@ The workflow is not yet a production-ready external beta. The exact remaining wo
 | P1 | Operate reconciliation and pending-review expiry jobs with alerts, retention, and runbook; rehearse ambiguous outcomes | 0.5–1 day | Scheduler/operations platform; endpoint currently requires authorized manual invocation and conservatively never retries |
 | P1 | Run staging security/release exercise and publish final release report | 0.5–1 day | Completion of staging, mail, browser automation, and restore drill |
 
-Estimated engineering effort is **5–11 days**, plus external provider provisioning and any DNS approval delays. The TypeScript SDK/tool gateway is the main product gap for a developer who wants to connect their own agent; current UI can drive the real runtime, but there is no supported SDK/credential issuance path.
+Estimated engineering effort is **6–12 days**, plus external provider provisioning and any DNS approval delays. The TypeScript SDK/tool gateway is the main product gap for a developer who wants to connect their own agent; current UI can drive the real runtime, but there is no supported SDK/credential issuance path.
 
 ## Product-scope boundaries
 
