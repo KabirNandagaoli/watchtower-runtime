@@ -6,7 +6,7 @@ def test_phase_one_schema_keeps_identity_and_authority_separate():
     expected = {
         "users", "auth_sessions", "workspace_members", "workspaces",
         "agents", "agent_credentials", "tasks", "policies",
-        "policy_versions", "audit_events", "workspace_invitations",
+        "policy_versions", "audit_events", "review_requests", "workspace_invitations",
     }
     assert expected.issubset(Base.metadata.tables)
     assert "user_id" not in Base.metadata.tables["agents"].c

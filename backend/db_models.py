@@ -210,6 +210,39 @@ class PolicyVersion(Base):
     )
 
 
+class ReviewRequest(Base):
+    """Mutable workflow state for an immutable, exact-operation review event."""
+    __tablename__ = "review_requests"
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    workspace_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False, index=True)
+    review_event_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False, unique=True)
+    agent_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    task_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    policy_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    policy_version_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    requested_by_user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
+    operation: Mapped[str] = mapped_column(String(16), nullable=False)
+    target: Mapped[str] = mapped_column(Text, nullable=False)
+    request_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    decided_by_user_id: Mapped[Optional[UUID]] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"))
+    decision_reason: Mapped[Optional[str]] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    decided_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    consumed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    __table_args__ = (
+        ForeignKeyConstraint(["workspace_id", "review_event_id"], ["audit_events.workspace_id", "audit_events.id"], ondelete="RESTRICT", name="fk_review_requests_event"),
+        ForeignKeyConstraint(["workspace_id", "agent_id", "task_id"], ["tasks.workspace_id", "tasks.agent_id", "tasks.id"], ondelete="RESTRICT", name="fk_review_requests_task_context"),
+        ForeignKeyConstraint(["workspace_id", "policy_id"], ["policies.workspace_id", "policies.id"], ondelete="RESTRICT", name="fk_review_requests_policy"),
+        ForeignKeyConstraint(["workspace_id", "policy_id", "policy_version_id"], ["policy_versions.workspace_id", "policy_versions.policy_id", "policy_versions.id"], ondelete="RESTRICT", name="fk_review_requests_policy_version"),
+        CheckConstraint("operation IN ('read','write')", name="ck_review_requests_operation"),
+        CheckConstraint("status IN ('pending','approved','rejected','consumed','expired')", name="ck_review_requests_status"),
+        CheckConstraint("length(request_digest) = 64", name="ck_review_requests_digest"),
+        Index("ix_review_requests_workspace_status_created", "workspace_id", "status", "created_at"),
+    )
+
+
 class AuditEvent(Base):
     __tablename__ = "audit_events"
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)

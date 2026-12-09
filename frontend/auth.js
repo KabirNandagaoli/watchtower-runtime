@@ -5,10 +5,12 @@
   let csrf = '';
   let workspaces = [];
   let currentWorkspace = '';
+  let currentRole = '';
   let release;
   const ready = new Promise(resolve => { release = resolve; });
   window.watchtowerReady = ready;
   window.watchtowerWorkspace = () => currentWorkspace;
+  window.watchtowerRole = () => currentRole;
   window.watchtowerCsrf = () => csrf;
   const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const json = (method, body) => ({method, headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
@@ -22,6 +24,13 @@
     if (workspaceControl) workspaceControl.style.display = 'none';
     if (logoutControl) logoutControl.style.display = 'none';
     app.innerHTML = `<section class="runtime" style="max-width:560px;margin:0 auto"><p class="kicker">WATCHTOWER DEVELOPER BETA</p><h1 style="font-size:32px">${esc(title)}</h1><p class="notice">${esc(lead)}</p>${body}<p class="notice" id="auth-message" role="status"></p></section>`;
+  }
+  function publicLanding() {
+    document.querySelector('nav').style.display = 'none';
+    document.querySelector('#new-agent').style.display = 'none';
+    authView('Autonomy with clear boundaries.', 'Watchtower authorizes AI agent actions against the current task, then records what actually happened.',
+      '<section class="authority"><div><h3>ALLOW</h3><p>Task-scoped actions run through the controlled runtime.</p></div><div><h3>REVIEW</h3><p>Actions pause for an authorized human decision.</p></div><div><h3>BLOCK</h3><p>Actions outside current authority do not execute.</p></div></section><p class="notice">Workspaces keep agents, policies and audit history private. Developer Beta access is invitation based.</p><button id="wt-signin">Sign in</button>');
+    document.querySelector('#wt-signin').onclick = signIn;
   }
   function message(value) { const node = document.querySelector('#auth-message'); if (node) node.textContent = value; }
   function signIn() {
@@ -79,13 +88,14 @@
     };
   }
   function workspacePicker() {
+    currentRole = (workspaces.find(workspace => workspace.id === currentWorkspace) || {}).role || '';
     document.querySelector('nav').style.display = 'flex';
     document.querySelector('#new-agent').style.display = '';
     let holder = document.querySelector('#wt-workspace-control');
     if (!holder) { holder = document.createElement('div'); holder.id = 'wt-workspace-control'; holder.style.cssText = 'display:flex;align-items:center;gap:8px'; document.querySelector('header').insertBefore(holder, document.querySelector('nav')); }
     holder.style.display = 'flex';
     holder.innerHTML = `<select id="wt-workspace" aria-label="Workspace" style="border:1px solid #e5e5e2;background:#fff;padding:8px;border-radius:4px;max-width:160px">${workspaces.map(w => `<option value="${esc(w.id)}" ${w.id === currentWorkspace ? 'selected' : ''}>${esc(w.name)}</option>`).join('')}<option value="__members">Workspace members…</option><option value="__new_workspace">+ New workspace</option></select>`;
-    holder.querySelector('select').onchange = event => { if (event.target.value === '__new_workspace') { createWorkspace(); return; } if (event.target.value === '__members') { window.watchtowerOpenMembers(); event.target.value = currentWorkspace; return; } currentWorkspace = event.target.value; localStorage.setItem('watchtower-workspace', currentWorkspace); document.querySelector('nav button[data-page="overview"]').click(); };
+    holder.querySelector('select').onchange = event => { if (event.target.value === '__new_workspace') { createWorkspace(); return; } if (event.target.value === '__members') { window.watchtowerOpenMembers(); event.target.value = currentWorkspace; return; } currentWorkspace = event.target.value; currentRole = (workspaces.find(workspace => workspace.id === currentWorkspace) || {}).role || ''; localStorage.setItem('watchtower-workspace', currentWorkspace); document.querySelector('nav button[data-page="overview"]').click(); };
     let logout = document.querySelector('#wt-logout');
     if (!logout) { logout = document.createElement('button'); logout.id = 'wt-logout'; logout.className = 'secondary'; logout.textContent = 'Sign out'; document.querySelector('header').appendChild(logout); }
     logout.style.display = '';
@@ -95,13 +105,14 @@
     document.querySelector('nav').style.display = 'none';
     document.querySelector('#new-agent').style.display = 'none';
     authView('Create a workspace', 'A workspace keeps its members, agents, tasks, policies and audit history isolated.',
-      '<form id="wt-workspace"><label>Workspace name<input name="name" maxlength="120" required></label><button>Create workspace</button></form>');
-    document.querySelector('#wt-workspace').onsubmit = async event => {
+      '<form id="wt-workspace-form"><label>Workspace name<input name="name" maxlength="120" required></label><button>Create workspace</button></form>');
+    document.querySelector('#wt-workspace-form').onsubmit = async event => {
       event.preventDefault();
       const result = await safeFetch('/api/v1/workspaces', Object.assign(json('POST', Object.fromEntries(new FormData(event.currentTarget))), {headers:{'Content-Type':'application/json','X-CSRF-Token':csrf}}));
       if (!result.ok) { message('Workspace could not be created. Please try again.'); return; }
       currentWorkspace = (await result.json()).id;
       await loadWorkspaceState();
+      document.querySelector('nav button[data-page="overview"]').click();
     };
   }
   async function loadWorkspaceState() {
@@ -152,6 +163,6 @@
     if (route === 'verify' && token) { await verifyEmail(token); return; }
     if (route === 'reset-password' && token) { resetPassword(token); return; }
     const response = await safeFetch('/api/v1/auth/me');
-    if (response.ok) await establish(); else signIn();
+    if (response.ok) await establish(); else publicLanding();
   })();
 })();

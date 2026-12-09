@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from .auth_service import Principal
 from .db import set_security_context
-from .db_models import Agent, Policy, PolicyVersion, Task, Workspace, WorkspaceMember
+from .db_models import Agent, AuditEvent, Policy, PolicyVersion, ReviewRequest, Task, Workspace, WorkspaceMember
 from .permissions import has_permission
 from runtime.linux_runtime import normalize_relative_path
 
@@ -47,6 +47,15 @@ class AuthorizationResult:
     reason: str
     rule_id: str | None
     policy_version_id: UUID | None
+    policy_id: UUID | None = None
+    approved_review_request_id: UUID | None = None
+
+
+def runtime_request_digest(operation: str, target: str, content: str = "",
+                           command: list[str] | None = None) -> str:
+    payload = json.dumps({"operation": operation, "target": target, "content": content,
+                          "command": command or []}, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def validate_policy_document(document: dict[str, Any]) -> PolicyDocument:
@@ -79,6 +88,9 @@ def authorize_runtime_operation(
     operation: str,
     target: str,
     expected_policy_version_id: UUID | None = None,
+    request_digest: str | None = None,
+    approval_request_id: UUID | None = None,
+    current_attempt_id: UUID | None = None,
 ) -> AuthorizationResult:
     """Lock current authority records, validate them, and return a decision.
 
@@ -167,10 +179,36 @@ def authorize_runtime_operation(
             return _not_allowed("Policy has no unique rule for this operation and path", version.id)
         rule = matches[0]
         rule_id = f"policy:{policy.id}:v{version.version}:{operation}:{rule.path}"
-        if rule.decision == "REVIEW":
-            return AuthorizationResult("REVIEW", "Human review is required before this operation", rule_id, version.id)
         if rule.decision == "BLOCK":
             return _not_allowed("The current policy blocks this operation", version.id, rule_id)
-        return AuthorizationResult("ALLOW", "Task authority and current policy allow this operation", rule_id, version.id)
+        if approval_request_id is not None and rule.decision != "REVIEW":
+            return _not_allowed("Human approval applies only to an operation currently requiring review", version.id, rule_id)
+        if rule.decision == "REVIEW" or approval_request_id is not None:
+            if approval_request_id is None:
+                return AuthorizationResult("REVIEW", "Human review is required before this operation", rule_id, version.id, policy.id)
+            approval = db.scalar(select(ReviewRequest).where(
+                ReviewRequest.workspace_id == workspace_id,
+                ReviewRequest.id == approval_request_id,
+            ).with_for_update())
+            if (approval is None or approval.status != "approved" or approval.expires_at <= now
+                    or approval.agent_id != agent_id or approval.task_id != task_id
+                    or approval.policy_id != policy.id or approval.policy_version_id != version.id
+                    or approval.operation != operation or approval.target != normalized_target
+                    or request_digest is None or approval.request_digest != request_digest):
+                return _not_allowed("The approval is missing, expired, stale, or bound to a different operation", version.id, rule_id)
+            prior_attempt_query = select(AuditEvent.id).where(
+                AuditEvent.workspace_id == workspace_id,
+                AuditEvent.event_type == "runtime.execution_attempt",
+                AuditEvent.details["approved_review_request_id"].as_string() == str(approval_request_id),
+            )
+            if current_attempt_id is not None:
+                prior_attempt_query = prior_attempt_query.where(AuditEvent.id != current_attempt_id)
+            if db.scalar(prior_attempt_query.limit(1)) is not None:
+                return _not_allowed("This approval has already been used or reserved by an execution attempt", version.id, rule_id)
+            return AuthorizationResult("ALLOW", "Exact operation approved by an authorized workspace member",
+                                       rule_id + ":human-approved", version.id, policy.id, approval.id)
+        if rule.decision == "BLOCK":
+            return _not_allowed("The current policy blocks this operation", version.id, rule_id)
+        return AuthorizationResult("ALLOW", "Task authority and current policy allow this operation", rule_id, version.id, policy.id)
     except (ValidationError, ValueError, TypeError, AttributeError):
         return _not_allowed("Task authority or policy document is invalid", version.id)

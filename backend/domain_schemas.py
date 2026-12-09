@@ -46,3 +46,8 @@ class RuntimeAction(BaseModel):
     content: str = Field(default="", max_length=100000)
     command: list[str] = Field(default_factory=list, max_length=64)
     policy_version_id: Optional[str] = None
+    approval_request_id: Optional[str] = None
+
+
+class ReviewDecision(BaseModel):
+    reason: str = Field(default="", max_length=1000)

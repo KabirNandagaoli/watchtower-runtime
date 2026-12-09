@@ -34,6 +34,8 @@ GRANT USAGE ON SCHEMA public TO watchtower_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO watchtower_app;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO watchtower_app;
 REVOKE UPDATE, DELETE ON TABLE audit_events, policy_versions FROM watchtower_app;
+GRANT SELECT, INSERT, UPDATE ON TABLE review_requests TO watchtower_app;
+REVOKE DELETE ON TABLE review_requests FROM watchtower_app;
 ```
 
 Set corresponding `ALTER DEFAULT PRIVILEGES` for the migration role so newly created tables receive the required runtime grants, then explicitly revoke update/delete on immutable security tables after every migration. Do not grant `BYPASSRLS`, table ownership, or superuser privileges to the application role. RLS is defense in depth; application services must continue to set the authenticated user and selected workspace context before tenant queries.
@@ -72,8 +74,10 @@ All runtime routes use the same execution gateway. An ALLOW decision and `DISPAT
 
 This guarantee assumes all policy mutations and revocation paths use the application service locking protocol and the configured PostgreSQL primary. Direct privileged database changes are outside that application-level serialization guarantee. A failure to revalidate or a missing database fails closed. If an operation finishes but its outcome cannot be committed, its durable attempt remains `DISPATCH_PENDING` and must be treated as uncertain until reconciled.
 
-REVIEW requests are persisted as immutable `authorization.review_requested` audit events with `PENDING_APPROVAL`, parent decision, policy version, correlation ID, target, and a digest of the request content. The read-only `/authorization/reviews` endpoint lists them. There is no approval endpoint or automatic approval in this release; a pending review never executes.
+REVIEW requests are persisted in the workspace-isolated `review_requests` table and as immutable `authorization.review_requested` audit events with a parent authorization decision, policy version, correlation ID, target, and a digest of the exact request. `GET /api/v1/workspaces/{workspace_id}/authorization/reviews` lists valid pending requests. Owner/admin-only `POST .../authorization/reviews/{id}/approve` and `/reject` record an attributed immutable audit event. Approval is single-use, expires after ten minutes, and is bound to exact agent, task, operation, target, content/command digest, and current policy version. It does not change the standing policy or execute. The caller must explicitly resubmit the exact request with `approval_request_id`; the execution gateway revalidates current authority immediately before dispatch.
+
+Owner/admins can run `POST /api/v1/workspaces/{workspace_id}/runtime/execution-attempts/reconcile` with CSRF protection. It appends an idempotent system-attributed `OUTCOME_UNKNOWN` event for `DISPATCH_PENDING` attempts at least five minutes old that have no linked outcome. Reconciliation never retries the operation and never claims that it succeeded. It is manually triggered; schedule it through an operator-controlled job only after defining monitoring and retention expectations.
 
 `ControlledRuntime` process execution is disabled. Its file operations use directory descriptors, `O_NOFOLLOW`, and atomic replacement; paths are restricted to exact task-authorized paths and payloads are bounded. This is a race-resistant application file boundary, not OS-level isolation. Do not run untrusted code in the web process. Re-enabling process execution requires a separately provisioned and tested sandbox with filesystem, network, environment, identity, and resource restrictions.
 
-Human approval actions, permission expansion, dynamic execution graphs, delegated-agent authorization, and agent credential issuance remain future work.
+The current approval is a one-time exact-operation decision; it does not implement durable permission expansion. An external SDK/tool gateway, automated reconciliation schedule, delegated-agent authorization, dynamic execution graphs, agent credential issuance, and a process sandbox remain future work.

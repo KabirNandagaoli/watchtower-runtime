@@ -9,6 +9,16 @@ from backend.security import hash_token
 from sqlalchemy import create_engine, text
 
 
+def test_public_landing_and_existing_styles_are_served_without_authentication():
+    with TestClient(app) as public_client:
+        page = public_client.get("/")
+        stylesheet = public_client.get("/static/style.css")
+    assert page.status_code == 200
+    assert 'href="/static/style.css"' in page.text
+    assert '/static/auth.js' in page.text
+    assert stylesheet.status_code == 200
+    assert "--" in stylesheet.text
+
 
 @pytest.fixture
 def client(monkeypatch, tmp_path):
@@ -26,7 +36,7 @@ def client(monkeypatch, tmp_path):
     admin = create_engine(admin_url)
     try:
         with admin.begin() as connection:
-            connection.execute(text("TRUNCATE TABLE auth_rate_limits, email_action_tokens, auth_sessions, audit_events, policy_versions, policies, tasks, agent_credentials, agents, workspace_invitations, workspace_members, workspaces, users CASCADE"))
+            connection.execute(text("TRUNCATE TABLE auth_rate_limits, email_action_tokens, auth_sessions, review_requests, audit_events, policy_versions, policies, tasks, agent_credentials, agents, workspace_invitations, workspace_members, workspaces, users CASCADE"))
     finally:
         admin.dispose()
     get_settings.cache_clear()

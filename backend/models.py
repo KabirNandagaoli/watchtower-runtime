@@ -44,6 +44,7 @@ class RuntimeActionRequest(BaseModel):
     content: str = ""
     command: list[str] = []
     policy_version_id: Optional[str] = None
+    approval_request_id: Optional[str] = None
 
 class EarlyAccessSignup(BaseModel):
     name: str = Field(min_length=2, max_length=100)

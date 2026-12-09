@@ -4,21 +4,22 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID, uuid4, uuid5, NAMESPACE_URL
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from sqlalchemy import select, func
+from sqlalchemy import select, func, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from .auth_service import Principal, get_current_principal, verify_csrf
 from .db import get_db, set_security_context
-from .db_models import Agent as AgentRecord, AuditEvent, Policy, PolicyVersion, Task
-from .domain_schemas import AgentCreate as AgentInput, PolicyCreate, PolicyVersionCreate, RuntimeAction, TaskCreate
+from .db_models import Agent as AgentRecord, AuditEvent, Policy, PolicyVersion, ReviewRequest, Task
+from .domain_schemas import AgentCreate as AgentInput, PolicyCreate, PolicyVersionCreate, ReviewDecision, RuntimeAction, TaskCreate
 from .models import ActionRequest
-from .authorization_service import validate_policy_document
+from .authorization_service import runtime_request_digest, validate_policy_document
 from .execution_gateway import DispatchResult, dispatch_runtime_operation, evaluate_runtime_request
 from .workspace_service import add_human_audit, require_workspace
 
@@ -86,6 +87,22 @@ def _review_details(content: str) -> dict[str, Any]:
     raw = content.encode("utf-8")
     return {"state": "pending", "request_sha256": hashlib.sha256(raw).hexdigest(),
             "request_bytes": len(raw)}
+
+
+def _create_review_request(db: Session, *, workspace_id: UUID, review_event: AuditEvent,
+                           principal: Principal, agent_id: UUID, task_id: UUID,
+                           policy_id: UUID | None, policy_version_id: UUID | None,
+                           operation: str, target: str, digest: str) -> ReviewRequest | None:
+    if operation not in {"read", "write"} or policy_id is None or policy_version_id is None:
+        return None
+    now = datetime.now(timezone.utc)
+    request = ReviewRequest(id=uuid4(), workspace_id=workspace_id, review_event_id=review_event.id,
+                            agent_id=agent_id, task_id=task_id, policy_id=policy_id,
+                            policy_version_id=policy_version_id, requested_by_user_id=principal.user.id,
+                            operation=operation, target=target, request_digest=digest, status="pending",
+                            created_at=now, expires_at=now + timedelta(days=7))
+    db.add(request)
+    return request
 
 
 @router.get("/agents")
@@ -359,10 +376,15 @@ def run_runtime_action(workspace_id: UUID, payload: RuntimeAction, request: Requ
         expected_version_id = UUID(payload.policy_version_id) if payload.policy_version_id else None
     except ValueError:
         raise HTTPException(status_code=422, detail="Policy version identifier must be a UUID") from None
+    try:
+        approval_request_id = UUID(payload.approval_request_id) if payload.approval_request_id else None
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Approval request identifier must be a UUID") from None
     target = payload.target or " ".join(payload.command)
     try:
         authorization = evaluate_runtime_request(db, principal, workspace_id, agent_id, task_id,
-                                                 payload.operation, target, expected_version_id)
+                                                 payload.operation, target, expected_version_id,
+                                                 payload.content, payload.command, approval_request_id)
         correlation_id = uuid4()
         auth_event = _record_event(
             db, workspace_id=workspace_id, principal=principal, agent_id=agent_id,
@@ -383,10 +405,19 @@ def run_runtime_action(workspace_id: UUID, payload: RuntimeAction, request: Requ
                 reason="Persisted review request; no approval has been granted",
                 rule_id=authorization.rule_id, policy_version_id=authorization.policy_version_id,
                 event_type="authorization.review_requested", correlation_id=correlation_id,
-                parent_event_id=auth_event.id, details=_review_details(payload.content),
+                parent_event_id=auth_event.id, details={**_review_details(payload.content),
+                    "request_digest": runtime_request_digest(payload.operation, target, payload.content, payload.command)},
+            )
+            db.flush()
+            review_request = _create_review_request(
+                db, workspace_id=workspace_id, review_event=review_event, principal=principal,
+                agent_id=agent_id, task_id=task_id, policy_id=authorization.policy_id,
+                policy_version_id=authorization.policy_version_id, operation=payload.operation,
+                target=target, digest=runtime_request_digest(payload.operation, target, payload.content, payload.command),
             )
             db.commit()
             return {"id": str(review_event.id), "authorization_event_id": str(authorization_event_id),
+                    "review_request_id": str(review_request.id) if review_request else None,
                     "timestamp": review_event.occurred_at.isoformat(), "agent_id": str(agent_id),
                     "task_id": str(task_id), "action": payload.operation, "target": target,
                     "decision": "REVIEW", "policy_decision": "REVIEW",
@@ -412,7 +443,9 @@ def run_runtime_action(workspace_id: UUID, payload: RuntimeAction, request: Requ
             reason="Authorized attempt persisted before dispatch", rule_id=authorization.rule_id,
             policy_version_id=authorization.policy_version_id,
             event_type="runtime.execution_attempt", correlation_id=correlation_id,
-            parent_event_id=auth_event.id, details=_review_details(payload.content),
+            parent_event_id=auth_event.id, details={**_review_details(payload.content),
+                "approved_review_request_id": str(authorization.approved_review_request_id)
+                if authorization.approved_review_request_id else None},
         )
         attempt_event_id = attempt_event.id
         db.commit()
@@ -423,7 +456,8 @@ def run_runtime_action(workspace_id: UUID, payload: RuntimeAction, request: Requ
     try:
         result = dispatch_runtime_operation(db, principal, workspace_id, agent_id, task_id,
                                             payload.operation, payload.target, payload.content,
-                                            payload.command, authorization.policy_version_id)
+                                            payload.command, authorization.policy_version_id,
+                                            approval_request_id, attempt_event_id)
     except SQLAlchemyError:
         db.rollback()
         # No runtime dispatch occurs until authorization queries complete. The
@@ -518,8 +552,15 @@ def authorize_action(workspace_id: UUID, payload: ActionRequest, request: Reques
             reason="Persisted review request; no approval has been granted", rule_id=result.rule_id,
             policy_version_id=result.policy_version_id, event_type="authorization.review_requested",
             correlation_id=correlation_id, parent_event_id=event.id,
-            details=_review_details(payload.action + "\0" + payload.target),
+            details={"state": "pending", "request_digest": runtime_request_digest(operation, payload.target),
+                     "request_sha256": hashlib.sha256((payload.action + "\0" + payload.target).encode("utf-8")).hexdigest()},
         )
+        db.flush()
+        _create_review_request(db, workspace_id=workspace_id, review_event=review_event,
+                               principal=principal, agent_id=agent_id, task_id=task_id,
+                               policy_id=result.policy_id, policy_version_id=result.policy_version_id,
+                               operation=operation, target=payload.target,
+                               digest=runtime_request_digest(operation, payload.target))
     db.commit()
     return {"id": str(review_event.id if review_event else event.id),
             "authorization_event_id": str(event.id), "timestamp": event.occurred_at.isoformat(), "agent_id": str(agent_id),
@@ -553,15 +594,196 @@ def list_pending_reviews(workspace_id: UUID, limit: int = 100,
                          principal: Principal = Depends(get_current_principal), db: Session = Depends(get_db)):
     require_workspace(db, principal, workspace_id, "policy:read")
     limit = max(1, min(limit, 500))
-    rows = db.scalars(select(AuditEvent).where(
+    now = datetime.now(timezone.utc)
+    rows = db.execute(select(ReviewRequest, AuditEvent).join(
+        AuditEvent, (AuditEvent.workspace_id == ReviewRequest.workspace_id)
+        & (AuditEvent.id == ReviewRequest.review_event_id)
+    ).where(ReviewRequest.workspace_id == workspace_id,
+            ReviewRequest.status == "pending", ReviewRequest.expires_at > now)
+      .order_by(ReviewRequest.created_at.asc()).limit(limit)).all()
+    return [{"id": str(review.id), "review_event_id": str(event.id),
+             "authorization_event_id": str(event.parent_event_id),
+             "correlation_id": str(event.correlation_id), "agent_id": str(review.agent_id),
+             "task_id": str(review.task_id), "policy_id": str(review.policy_id),
+             "policy_version_id": str(review.policy_version_id), "operation": review.operation,
+             "action": review.operation, "target": review.target, "decision": "REVIEW",
+             "state": review.status, "reason": event.reason,
+             "request_digest": review.request_digest,
+             "created_at": review.created_at.isoformat(), "expires_at": review.expires_at.isoformat()}
+            for review, event in rows]
+
+
+def _decide_review(workspace_id: UUID, review_request_id: UUID, request: Request, principal: Principal,
+                   db: Session, *, approve: bool, reason: str) -> dict[str, str]:
+    verify_csrf(request, principal)
+    require_workspace(db, principal, workspace_id, "approval:manage")
+    candidate = db.scalar(select(ReviewRequest).where(
+        ReviewRequest.workspace_id == workspace_id, ReviewRequest.id == review_request_id,
+    ))
+    if candidate is None:
+        raise HTTPException(status_code=404, detail="Review request not found")
+    if candidate.status != "pending":
+        raise HTTPException(status_code=409, detail="Review request is no longer pending")
+
+    # Lock and validate current task, agent and policy version before changing
+    # review state. This uses the same lock order and policy serialization as dispatch.
+    current = evaluate_runtime_request(db, principal, workspace_id, candidate.agent_id,
+                                      candidate.task_id, candidate.operation, candidate.target,
+                                      candidate.policy_version_id)
+    review = db.scalar(select(ReviewRequest).where(
+        ReviewRequest.workspace_id == workspace_id, ReviewRequest.id == review_request_id,
+    ).with_for_update())
+    if review is None or review.status != "pending":
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Review request is no longer pending")
+    now = datetime.now(timezone.utc)
+    event = db.scalar(select(AuditEvent).where(
+        AuditEvent.workspace_id == workspace_id, AuditEvent.id == review.review_event_id,
+    ))
+    if event is None:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Review audit record is unavailable")
+    is_current = (review.expires_at > now and current.decision == "REVIEW"
+                  and current.policy_id == review.policy_id
+                  and current.policy_version_id == review.policy_version_id)
+    if not is_current:
+        review.status = "expired"
+        review.decided_by_user_id = principal.user.id
+        review.decided_at = now
+        review.decision_reason = "Policy or task authority changed, or the request expired"
+        _record_event(db, workspace_id=workspace_id, principal=principal, agent_id=review.agent_id,
+                      task_id=review.task_id, action=review.operation, target=review.target,
+                      decision="BLOCK", enforcement="REVIEW_EXPIRED", actual_result=None,
+                      reason=review.decision_reason, rule_id=None,
+                      policy_version_id=review.policy_version_id,
+                      event_type="authorization.review_expired", correlation_id=event.correlation_id,
+                      parent_event_id=event.id, details={"review_request_id": str(review.id)})
+        db.commit()
+        raise HTTPException(status_code=409, detail="Review request expired or its policy version is stale")
+
+    review.status = "approved" if approve else "rejected"
+    review.decided_by_user_id = principal.user.id
+    review.decided_at = now
+    review.decision_reason = reason[:1000] or ("Approved by an authorized workspace member" if approve else "Rejected by an authorized workspace member")
+    if approve:
+        review.expires_at = now + timedelta(minutes=10)
+    _record_event(db, workspace_id=workspace_id, principal=principal, agent_id=review.agent_id,
+                  task_id=review.task_id, action=review.operation, target=review.target,
+                  decision="ALLOW" if approve else "BLOCK",
+                  enforcement="APPROVED" if approve else "REJECTED", actual_result=None,
+                  reason=review.decision_reason, rule_id=None,
+                  policy_version_id=review.policy_version_id,
+                  event_type="authorization.review_approved" if approve else "authorization.review_rejected",
+                  correlation_id=event.correlation_id, parent_event_id=event.id,
+                  details={"review_request_id": str(review.id), "request_digest": review.request_digest})
+    db.commit()
+    return {"review_request_id": str(review.id), "status": review.status,
+            "policy_version_id": str(review.policy_version_id)}
+
+
+@router.post("/authorization/reviews/{review_request_id}/approve")
+def approve_review(workspace_id: UUID, review_request_id: UUID, request: Request,
+                   payload: ReviewDecision,
+                   principal: Principal = Depends(get_current_principal), db: Session = Depends(get_db)):
+    return _decide_review(workspace_id, review_request_id, request, principal, db,
+                          approve=True, reason=payload.reason)
+
+
+@router.post("/authorization/reviews/{review_request_id}/reject")
+def reject_review(workspace_id: UUID, review_request_id: UUID, request: Request,
+                  payload: ReviewDecision,
+                  principal: Principal = Depends(get_current_principal), db: Session = Depends(get_db)):
+    return _decide_review(workspace_id, review_request_id, request, principal, db,
+                          approve=False, reason=payload.reason)
+
+
+@router.post("/runtime/execution-attempts/reconcile")
+def reconcile_pending_attempts(workspace_id: UUID, request: Request, min_age_seconds: int = 300,
+                               limit: int = 250,
+                               principal: Principal = Depends(get_current_principal), db: Session = Depends(get_db)):
+    """Append a conservative uncertain outcome for stale attempts with no outcome."""
+    verify_csrf(request, principal)
+    require_workspace(db, principal, workspace_id, "runtime:reconcile")
+    if min_age_seconds < 300 or min_age_seconds > 86400 or limit < 1 or limit > 1000:
+        raise HTTPException(status_code=422, detail="Reconciliation bounds are invalid")
+    cutoff = datetime.now(timezone.utc) - timedelta(seconds=min_age_seconds)
+    now = datetime.now(timezone.utc)
+    attempts = db.scalars(select(AuditEvent).where(
         AuditEvent.workspace_id == workspace_id,
-        AuditEvent.event_type == "authorization.review_requested",
-        AuditEvent.enforcement_status == "PENDING_APPROVAL",
+        AuditEvent.event_type == "runtime.execution_attempt",
+        AuditEvent.enforcement_status == "DISPATCH_PENDING",
+        AuditEvent.occurred_at <= cutoff,
     ).order_by(AuditEvent.occurred_at.asc()).limit(limit)).all()
-    return [{"id": str(event.id), "authorization_event_id": str(event.parent_event_id),
-             "correlation_id": str(event.correlation_id), "agent_id": str(event.agent_id),
-             "task_id": str(event.task_id), "policy_version_id": str(event.policy_version_id),
-             "action": event.action, "target": event.target, "decision": event.decision,
-             "state": "pending", "reason": event.reason, "request_digest": event.details.get("request_sha256"),
-             "created_at": event.occurred_at.isoformat()} for event in rows]
+    reconciled: list[str] = []
+    for attempt in attempts:
+        lock_key = int.from_bytes(attempt.id.bytes[:8], "big", signed=True)
+        if not db.scalar(text("SELECT pg_try_advisory_xact_lock(:lock_key)"), {"lock_key": lock_key}):
+            continue
+        exists = db.scalar(select(AuditEvent.id).where(
+            AuditEvent.workspace_id == workspace_id,
+            AuditEvent.event_type == "runtime.execution_outcome",
+            AuditEvent.parent_event_id == attempt.id,
+        ).limit(1))
+        if exists is not None:
+            continue
+        outcome_id = uuid5(NAMESPACE_URL, "watchtower-runtime-outcome:" + str(attempt.id))
+        details = {"reconciliation": "stale attempt without a persisted outcome",
+                   "reconciled_by_user_id": str(principal.user.id),
+                   "dispatch_may_or_may_not_have_occurred": True}
+        statement = pg_insert(AuditEvent).values(
+            id=outcome_id, workspace_id=workspace_id, actor_user_id=None, actor_type="system",
+            agent_id=attempt.agent_id, task_id=attempt.task_id,
+            parent_event_id=attempt.id, policy_version_id=attempt.policy_version_id,
+            event_type="runtime.execution_outcome", action=attempt.action, target=attempt.target,
+            decision=attempt.decision, enforcement_status="OUTCOME_UNKNOWN", actual_result="UNCERTAIN",
+            reason="No durable execution outcome was found; reconciliation cannot determine whether dispatch completed",
+            rule_id=attempt.rule_id, correlation_id=attempt.correlation_id, details=details,
+            occurred_at=datetime.now(timezone.utc),
+        ).on_conflict_do_nothing(index_elements=[AuditEvent.id]).returning(AuditEvent.id)
+        created = db.scalar(statement)
+        if created is not None:
+            reconciled.append(str(attempt.id))
+            approved_id = (attempt.details or {}).get("approved_review_request_id")
+            if approved_id:
+                try:
+                    approval = db.scalar(select(ReviewRequest).where(
+                        ReviewRequest.workspace_id == workspace_id,
+                        ReviewRequest.id == UUID(approved_id),
+                    ).with_for_update())
+                    if approval is not None and approval.status == "approved":
+                        approval.status = "consumed"
+                        approval.consumed_at = datetime.now(timezone.utc)
+                except (ValueError, TypeError):
+                    pass
+    expired_reviews = db.scalars(select(ReviewRequest).where(
+        ReviewRequest.workspace_id == workspace_id, ReviewRequest.status == "pending",
+        ReviewRequest.expires_at <= now,
+    ).order_by(ReviewRequest.expires_at.asc()).limit(250).with_for_update(skip_locked=True)).all()
+    expired_review_ids: list[str] = []
+    for review in expired_reviews:
+        original = db.scalar(select(AuditEvent).where(
+            AuditEvent.workspace_id == workspace_id, AuditEvent.id == review.review_event_id,
+        ))
+        if original is None:
+            continue
+        review.status = "expired"
+        review.decided_at = now
+        review.decision_reason = "The human review window expired without a decision"
+        event_id = uuid5(NAMESPACE_URL, "watchtower-review-expired:" + str(review.id))
+        statement = pg_insert(AuditEvent).values(
+            id=event_id, workspace_id=workspace_id, actor_user_id=None, actor_type="system",
+            agent_id=review.agent_id, task_id=review.task_id, parent_event_id=original.id,
+            policy_version_id=review.policy_version_id, event_type="authorization.review_expired",
+            action=review.operation, target=review.target, decision="BLOCK",
+            enforcement_status="REVIEW_EXPIRED", actual_result=None,
+            reason=review.decision_reason, rule_id=None, correlation_id=original.correlation_id,
+            details={"review_request_id": str(review.id), "reconciled_by_user_id": str(principal.user.id)},
+            occurred_at=now,
+        ).on_conflict_do_nothing(index_elements=[AuditEvent.id]).returning(AuditEvent.id)
+        if db.scalar(statement) is not None:
+            expired_review_ids.append(str(review.id))
+    db.commit()
+    return {"reconciled_count": len(reconciled), "attempt_ids": reconciled,
+            "expired_review_count": len(expired_review_ids), "expired_review_request_ids": expired_review_ids,
+            "outcome": "OUTCOME_UNKNOWN", "min_age_seconds": min_age_seconds}
 

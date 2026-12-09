@@ -92,7 +92,7 @@ def test_bootstrap_invite_verify_login_csrf_and_role_access(monkeypatch, tmp_pat
     admin = create_engine(admin_db_url)
     try:
         with admin.begin() as conn:
-            conn.execute(text("TRUNCATE TABLE auth_rate_limits, email_action_tokens, auth_sessions, audit_events, policy_versions, policies, tasks, agent_credentials, agents, workspace_invitations, workspace_members, workspaces, users CASCADE"))
+            conn.execute(text("TRUNCATE TABLE auth_rate_limits, email_action_tokens, auth_sessions, review_requests, audit_events, policy_versions, policies, tasks, agent_credentials, agents, workspace_invitations, workspace_members, workspaces, users CASCADE"))
     finally:
         admin.dispose()
 
@@ -290,11 +290,97 @@ def test_bootstrap_invite_verify_login_csrf_and_role_access(monkeypatch, tmp_pat
             assert review_event["event_type"] == "authorization.review_requested"
             assert review_event["enforcement_status"] == "PENDING_APPROVAL"
             pending_queue = client.get(f"/api/v1/workspaces/{workspace_id}/authorization/reviews").json()
-            assert any(item["id"] == awaiting_review.json()["id"] and item["state"] == "pending"
+            review_request_id = awaiting_review.json()["review_request_id"]
+            assert any(item["id"] == review_request_id and item["state"] == "pending"
                        for item in pending_queue)
             assert not any(e["event_type"] == "runtime.execution_attempt"
                            and e["correlation_id"] == review_event["correlation_id"]
                            for e in client.get(f"/api/v1/workspaces/{workspace_id}/audit-events").json())
+
+            second_review = client.post(f"/api/v1/workspaces/{workspace_id}/runtime/actions",
+                headers={"X-CSRF-Token": csrf}, json={"agent_id":agent["id"], "task_id":agent["task_id"],
+                "operation":"write", "target":"review.txt", "content":"reject-this-exact-content"}).json()
+            rejected = client.post(
+                f"/api/v1/workspaces/{workspace_id}/authorization/reviews/{second_review['review_request_id']}/reject",
+                headers={"X-CSRF-Token": csrf}, json={"reason":"Scope was not approved"})
+            assert rejected.status_code == 200 and rejected.json()["status"] == "rejected"
+            assert not (runtime_data_dir / workspace_id / agent["id"] / agent["task_id"] / "review.txt").exists()
+
+            approved = client.post(
+                f"/api/v1/workspaces/{workspace_id}/authorization/reviews/{review_request_id}/approve",
+                headers={"X-CSRF-Token": csrf}, json={"reason":"Approved for this exact file write"})
+            assert approved.status_code == 200 and approved.json()["status"] == "approved"
+            approval_id = approved.json()["review_request_id"]
+            mismatched = client.post(f"/api/v1/workspaces/{workspace_id}/runtime/actions",
+                headers={"X-CSRF-Token": csrf}, json={"agent_id":agent["id"], "task_id":agent["task_id"],
+                "operation":"write", "target":"review.txt", "content":"different-content",
+                "approval_request_id":approval_id})
+            assert mismatched.status_code == 200 and mismatched.json()["decision"] == "BLOCK"
+            assert not (runtime_data_dir / workspace_id / agent["id"] / agent["task_id"] / "review.txt").exists()
+            exact_approved_action = client.post(f"/api/v1/workspaces/{workspace_id}/runtime/actions",
+                headers={"X-CSRF-Token": csrf}, json={"agent_id":agent["id"], "task_id":agent["task_id"],
+                "operation":"write", "target":"review.txt", "content":"must-not-write",
+                "approval_request_id":approval_id})
+            assert exact_approved_action.status_code == 200
+            assert exact_approved_action.json()["decision"] == "ALLOW"
+            assert exact_approved_action.json()["actual_result"] == "WRITTEN"
+            replay = client.post(f"/api/v1/workspaces/{workspace_id}/runtime/actions",
+                headers={"X-CSRF-Token": csrf}, json={"agent_id":agent["id"], "task_id":agent["task_id"],
+                "operation":"write", "target":"review.txt", "content":"must-not-write",
+                "approval_request_id":approval_id})
+            assert replay.status_code == 200 and replay.json()["decision"] == "BLOCK"
+            review_audit = client.get(f"/api/v1/workspaces/{workspace_id}/audit-events").json()
+            approval_event = next(row for row in review_audit if row["event_type"] == "authorization.review_approved"
+                                  and row["details"].get("review_request_id") == approval_id)
+            assert approval_event["actor_user_id"] == owner_user_id
+            assert any(row["event_type"] == "authorization.review_rejected"
+                       and row["details"].get("review_request_id") == second_review["review_request_id"]
+                       for row in review_audit)
+
+            expiring_review = client.post(f"/api/v1/workspaces/{workspace_id}/runtime/actions",
+                headers={"X-CSRF-Token":csrf}, json={"agent_id":agent["id"], "task_id":agent["task_id"],
+                "operation":"write", "target":"review.txt", "content":"expire-this-review"}).json()
+            with admin.begin() as conn:
+                conn.execute(text("UPDATE review_requests SET expires_at=now()-interval '1 hour' WHERE id=:id"),
+                             {"id":expiring_review["review_request_id"]})
+
+            reconciliation_attempt_id, reconciliation_auth_id, reconciliation_correlation = uuid4(), uuid4(), uuid4()
+            with admin.begin() as conn:
+                conn.execute(text("INSERT INTO audit_events (id,workspace_id,actor_user_id,actor_type,agent_id,task_id,"
+                    "policy_version_id,event_type,action,target,decision,enforcement_status,reason,correlation_id,details) "
+                    "VALUES (:id,:workspace,:actor,'human',:agent,:task,:version,'runtime.authorization','write',"
+                    "'demo.txt','ALLOW','AUTHORIZATION_GRANTED','test auth decision',:correlation,'{}'::jsonb)"), {
+                    "id":reconciliation_auth_id, "workspace":workspace_id, "actor":owner_user_id,
+                    "agent":agent["id"], "task":agent["task_id"], "version":policy_response.json()["version_id"],
+                    "correlation":reconciliation_correlation})
+                conn.execute(text("INSERT INTO audit_events (id,workspace_id,actor_user_id,actor_type,agent_id,task_id,"
+                    "parent_event_id,policy_version_id,event_type,action,target,decision,enforcement_status,reason,"
+                    "correlation_id,details,occurred_at) VALUES (:id,:workspace,:actor,'human',:agent,:task,:parent,"
+                    ":version,'runtime.execution_attempt','write','demo.txt','ALLOW','DISPATCH_PENDING','test stale attempt',"
+                    ":correlation,'{}'::jsonb,now()-interval '1 hour')"), {
+                    "id":reconciliation_attempt_id, "workspace":workspace_id, "actor":owner_user_id,
+                    "agent":agent["id"], "task":agent["task_id"], "parent":reconciliation_auth_id,
+                    "version":policy_response.json()["version_id"], "correlation":reconciliation_correlation})
+            reconciled = client.post(f"/api/v1/workspaces/{workspace_id}/runtime/execution-attempts/reconcile",
+                                     headers={"X-CSRF-Token":csrf})
+            assert reconciled.status_code == 200, reconciled.text
+            assert str(reconciliation_attempt_id) in reconciled.json()["attempt_ids"]
+            assert expiring_review["review_request_id"] in reconciled.json()["expired_review_request_ids"]
+            reconciled_events = client.get(f"/api/v1/workspaces/{workspace_id}/audit-events").json()
+            uncertain_reconciliation = next(row for row in reconciled_events
+                if row["parent_event_id"] == str(reconciliation_attempt_id))
+            assert uncertain_reconciliation["actor_type"] == "system"
+            assert uncertain_reconciliation["actual_result"] == "UNCERTAIN"
+            assert uncertain_reconciliation["enforcement_status"] == "OUTCOME_UNKNOWN"
+            assert uncertain_reconciliation["details"]["reconciled_by_user_id"] == owner_user_id
+            assert any(row["event_type"] == "authorization.review_expired"
+                       and row["parent_event_id"] == expiring_review["id"]
+                       for row in reconciled_events)
+            repeated_reconciliation = client.post(
+                f"/api/v1/workspaces/{workspace_id}/runtime/execution-attempts/reconcile",
+                headers={"X-CSRF-Token":csrf})
+            assert repeated_reconciliation.status_code == 200
+            assert str(reconciliation_attempt_id) not in repeated_reconciliation.json()["attempt_ids"]
             def forbidden_process(*args, **kwargs):
                 raise AssertionError("An API route attempted to launch a process")
 
@@ -329,12 +415,22 @@ def test_bootstrap_invite_verify_login_csrf_and_role_access(monkeypatch, tmp_pat
             assert "must-not-enter-audit" not in str(client.get(
                 f"/api/v1/workspaces/{workspace_id}/audit-events").json())
             assert client.get(f"/api/v1/workspaces/{workspace_id}/policies/{policy_response.json()['id']}/versions").json()[0]["version"] == 1
+            stale_review = client.post(f"/api/v1/workspaces/{workspace_id}/runtime/actions",
+                headers={"X-CSRF-Token":csrf}, json={"agent_id":agent["id"], "task_id":agent["task_id"],
+                "operation":"write", "target":"review.txt", "content":"version-bound-review"}).json()
             version_2 = client.post(f"/api/v1/workspaces/{workspace_id}/policies/{policy_response.json()['id']}/versions",
                                     headers={"X-CSRF-Token": csrf}, json={"document": {"version": 1, "rules": [
                                         {"operation": "write", "path": "artifact.txt", "decision": "ALLOW"},
                                         {"operation": "read", "path": "artifact.txt", "decision": "ALLOW"},
                                     ]}})
             assert version_2.status_code == 201 and version_2.json()["version"] == 3
+            stale_approval = client.post(
+                f"/api/v1/workspaces/{workspace_id}/authorization/reviews/{stale_review['review_request_id']}/approve",
+                headers={"X-CSRF-Token":csrf}, json={"reason":"Must reject stale policy version"})
+            assert stale_approval.status_code == 409
+            assert any(row["event_type"] == "authorization.review_expired"
+                       and row["parent_event_id"] == stale_review["id"]
+                       for row in client.get(f"/api/v1/workspaces/{workspace_id}/audit-events").json())
             assert len(client.get(f"/api/v1/workspaces/{workspace_id}/policies/{policy_response.json()['id']}/versions").json()) == 3
             stale = client.post(f"/api/v1/workspaces/{workspace_id}/runtime/actions", headers={"X-CSRF-Token": csrf}, json={
                 "agent_id": agent["id"], "task_id": agent["task_id"], "operation": "write", "target": "artifact.txt",
@@ -343,7 +439,7 @@ def test_bootstrap_invite_verify_login_csrf_and_role_access(monkeypatch, tmp_pat
             assert stale.json()["decision"] == "BLOCK" and stale.json()["actual_result"] is None
             assert "stale-policy-must-not-write" not in (runtime_data_dir / workspace_id
                 / agent["id"] / agent["task_id"] / "artifact.txt").read_text()
-            assert not (runtime_data_dir / workspace_id / agent["id"] / agent["task_id"] / "review.txt").exists()
+            assert (runtime_data_dir / workspace_id / agent["id"] / agent["task_id"] / "review.txt").read_text() == "must-not-write"
 
             no_policy_agent = client.post(f"/api/v1/workspaces/{workspace_id}/agents",
                 headers={"X-CSRF-Token": csrf}, json={"name":"No Policy Agent", "purpose":"Fail closed",
@@ -511,6 +607,10 @@ def test_bootstrap_invite_verify_login_csrf_and_role_access(monkeypatch, tmp_pat
                                         headers={"X-CSRF-Token": viewer_csrf}, json={"name": "forbidden",
                                         "document": {"decision": "ALLOW"}})
             assert denied_policy.status_code == 403
+            denied_review_decision = client.post(
+                f"/api/v1/workspaces/{workspace_id}/authorization/reviews/{second_review['review_request_id']}/approve",
+                headers={"X-CSRF-Token":viewer_csrf}, json={"reason":"Viewer must not approve"})
+            assert denied_review_decision.status_code == 403
 
             session_hash = hash_token(client.cookies.get("watchtower_session"))
             admin = create_engine(admin_db_url)

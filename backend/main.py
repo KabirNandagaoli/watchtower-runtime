@@ -158,7 +158,8 @@ def run_runtime_action(payload: RuntimeActionRequest, request: Request,
         raise HTTPException(status_code=422, detail="Task identifier must be a UUID") from None
     mapped = RuntimeAction(agent_id=str(agent_id), task_id=str(task_id), operation=payload.operation,
                            target=payload.target, content=payload.content, command=payload.command,
-                           policy_version_id=payload.policy_version_id)
+                           policy_version_id=payload.policy_version_id,
+                           approval_request_id=payload.approval_request_id)
     return persistent_runtime_action(workspace_id, mapped, request, principal, db)
 
 @app.get("/api/product-metrics")
