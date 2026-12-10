@@ -4,11 +4,9 @@ from .models import Boundary
 def compile_task(task: str, tools: Optional[List[str]] = None) -> Boundary:
     """A deliberately simple, deterministic demo compiler."""
     text = task.lower()
-    processes = ["python", "git", "pytest"]
-    if "database" in text:
-        processes.append("psql")
-    if "deploy" in text:
-        processes.append("docker")
+    # The current ControlledRuntime never dispatches processes. Keep the
+    # generated boundary honest until a separately tested sandbox exists.
+    processes: list[str] = []
     return Boundary(
         filesystem={"writable": ["/workspace"], "readable": ["/workspace"]},
         processes=processes,

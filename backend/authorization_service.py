@@ -41,6 +41,26 @@ class TaskAuthority(BaseModel):
     expires_at: Optional[datetime] = None
 
 
+AGENT_RUNTIME_SCOPES = frozenset({"runtime:read", "runtime:write"})
+
+
+def _credential_scope_allows(scopes: Any, operation: str) -> bool:
+    """Validate persisted credential scope data and apply its operation cap.
+
+    Empty and malformed scope documents are disabled. Reject the whole list if
+    any entry is unknown, rather than silently accepting a partially understood
+    credential.
+    """
+    if not isinstance(scopes, list) or not scopes:
+        return False
+    if any(not isinstance(scope, str) or scope not in AGENT_RUNTIME_SCOPES for scope in scopes):
+        return False
+    if len(scopes) != len(set(scopes)):
+        return False
+    required_scope = {"read": "runtime:read", "write": "runtime:write"}.get(operation)
+    return required_scope is not None and required_scope in scopes
+
+
 @dataclass(frozen=True)
 class AuthorizationResult:
     decision: str
@@ -111,6 +131,8 @@ def authorize_runtime_operation(
         if (credential is None or credential.revoked_at is not None
                 or (credential.expires_at is not None and credential.expires_at <= datetime.now(timezone.utc))):
             raise HTTPException(status_code=403, detail="Agent credential was revoked or expired")
+        if not _credential_scope_allows(credential.scopes, operation):
+            return _not_allowed("Agent credential does not grant this operation")
         membership = None
     else:
         membership = db.scalar(select(WorkspaceMember).where(

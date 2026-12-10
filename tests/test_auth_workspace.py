@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 from email import policy
 from email.parser import BytesParser
+from urllib.parse import urlsplit
 
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
@@ -74,11 +75,31 @@ def _take_mail_token(server: _MailServer, expected_route: str) -> str:
     return item["token"]
 
 
+def _require_disposable_test_database(url: str, setting_name: str, expected_role: str) -> None:
+    try:
+        parsed = urlsplit(url)
+        safe_target = (
+            parsed.scheme == "postgresql+psycopg"
+            and parsed.hostname == "127.0.0.1"
+            and parsed.port == 55439
+            and parsed.path == "/watchtower_test"
+            and parsed.username == expected_role
+            and not parsed.query
+            and not parsed.fragment
+        )
+    except ValueError:
+        safe_target = False
+    if not safe_target:
+        raise RuntimeError(f"{setting_name} must target role {expected_role} on 127.0.0.1:55439/watchtower_test")
+
+
 def test_bootstrap_invite_verify_login_csrf_and_role_access(monkeypatch, tmp_path):
     test_db_url = os.getenv("WATCHTOWER_TEST_DATABASE_URL")
     admin_db_url = os.getenv("WATCHTOWER_TEST_ADMIN_DATABASE_URL")
     if not test_db_url or not admin_db_url:
         raise RuntimeError("Set WATCHTOWER_TEST_DATABASE_URL and WATCHTOWER_TEST_ADMIN_DATABASE_URL to a disposable database")
+    _require_disposable_test_database(test_db_url, "WATCHTOWER_TEST_DATABASE_URL", "watchtower_app")
+    _require_disposable_test_database(admin_db_url, "WATCHTOWER_TEST_ADMIN_DATABASE_URL", "watchtower_admin")
     bootstrap_secret = "local-test-only-" + hash_token("generated-for-this-test-run")
     monkeypatch.setenv("DATABASE_URL", test_db_url)
     monkeypatch.setenv("WATCHTOWER_ENV", "test")
@@ -633,7 +654,13 @@ def test_bootstrap_invite_verify_login_csrf_and_role_access(monkeypatch, tmp_pat
 
             forgot = client.post("/api/v1/auth/password/forgot", json={"email": invited_email})
             assert forgot.status_code == 202
+            stale_reset_token = _take_mail_token(server, "reset-password")
+            replacement_forgot = client.post("/api/v1/auth/password/forgot", json={"email": invited_email})
+            assert replacement_forgot.status_code == 202
             reset_token = _take_mail_token(server, "reset-password")
+            assert client.post("/api/v1/auth/password/reset", json={
+                "token": stale_reset_token, "password": "viewer-password-stale-reset-long-enough",
+            }).status_code == 400
             admin = create_engine(admin_db_url)
             try:
                 with admin.connect() as conn:

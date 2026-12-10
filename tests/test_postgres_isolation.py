@@ -7,6 +7,7 @@ Never point these variables at production data.
 """
 import os
 from uuid import uuid4
+from urllib.parse import urlsplit
 
 import pytest
 from sqlalchemy import create_engine, text
@@ -19,15 +20,27 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _assert_test_database(url: str) -> None:
-    database = url.rsplit("/", 1)[-1].split("?", 1)[0].lower()
-    if "test" not in database:
-        pytest.fail("PostgreSQL integration URLs must target a database with 'test' in its name")
+def _assert_test_database(url: str, expected_role: str) -> None:
+    try:
+        parsed = urlsplit(url)
+        safe_target = (
+            parsed.scheme == "postgresql+psycopg"
+            and parsed.hostname == "127.0.0.1"
+            and parsed.port == 55439
+            and parsed.path == "/watchtower_test"
+            and parsed.username == expected_role
+            and not parsed.query
+            and not parsed.fragment
+        )
+    except ValueError:
+        safe_target = False
+    if not safe_target:
+        pytest.fail(f"PostgreSQL integration URL must target role {expected_role} on 127.0.0.1:55439/watchtower_test")
 
 
 def test_workspace_rls_denies_cross_workspace_reads_and_writes():
-    _assert_test_database(APP_URL)
-    _assert_test_database(ADMIN_URL)
+    _assert_test_database(APP_URL, "watchtower_app")
+    _assert_test_database(ADMIN_URL, "watchtower_admin")
     admin = create_engine(ADMIN_URL, pool_pre_ping=True)
     app = create_engine(APP_URL, pool_pre_ping=True)
     user_id, workspace_a, workspace_b = uuid4(), uuid4(), uuid4()

@@ -1,5 +1,7 @@
 import os
+import json
 import secrets
+from urllib.parse import urlsplit
 import pytest
 from fastapi.testclient import TestClient
 from backend.main import app
@@ -7,6 +9,24 @@ from backend.config import get_settings
 from backend.db import clear_cached_database_resources
 from backend.security import hash_token
 from sqlalchemy import create_engine, text
+
+
+def _require_disposable_test_database(url: str, setting_name: str, expected_role: str) -> None:
+    try:
+        parsed = urlsplit(url)
+        safe_target = (
+            parsed.scheme == "postgresql+psycopg"
+            and parsed.hostname == "127.0.0.1"
+            and parsed.port == 55439
+            and parsed.path == "/watchtower_test"
+            and parsed.username == expected_role
+            and not parsed.query
+            and not parsed.fragment
+        )
+    except ValueError:
+        safe_target = False
+    if not safe_target:
+        pytest.fail(f"{setting_name} must target role {expected_role} on 127.0.0.1:55439/watchtower_test")
 
 
 def test_public_landing_and_existing_styles_are_served_without_authentication():
@@ -26,6 +46,8 @@ def client(monkeypatch, tmp_path):
     admin_url = os.getenv("WATCHTOWER_TEST_ADMIN_DATABASE_URL")
     if not test_url or not admin_url:
         pytest.skip("PostgreSQL test database URLs are required for authenticated API coverage")
+    _require_disposable_test_database(test_url, "WATCHTOWER_TEST_DATABASE_URL", "watchtower_app")
+    _require_disposable_test_database(admin_url, "WATCHTOWER_TEST_ADMIN_DATABASE_URL", "watchtower_admin")
     bootstrap_secret = "api-test-" + secrets.token_urlsafe(24)
     monkeypatch.setenv("DATABASE_URL", test_url)
     monkeypatch.setenv("WATCHTOWER_ENV", "test")
@@ -255,6 +277,89 @@ def test_task_scoped_agent_credential_runs_through_gateway_and_is_revocable(clie
         json={"agent_id": agent["id"], "task_id": task_id, "operation": "write",
               "target": "allowed.txt", "content": "expired authority"})
     assert expired_response.status_code == 401
+
+
+def test_agent_credential_scopes_are_enforced_by_gateway_and_dispatch(client):
+    from uuid import UUID
+    from backend.auth_service import AgentPrincipal
+    from backend.db import get_session_factory
+    from backend.execution_gateway import dispatch_runtime_operation, evaluate_runtime_request
+    from backend.authorization_service import authorize_runtime_operation
+
+    human_headers = {"X-Watchtower-Workspace": client.workspace_id, "X-CSRF-Token": client.csrf}
+    agent = client.post("/api/agents", headers=human_headers, json={
+        "name": "Scope Boundary Agent", "purpose": "Credential scope regression",
+        "task": "Check individual credential caps", "permissions": ["workspace:read", "workspace:write"],
+        "allowed_paths": ["read.txt", "write.txt"],
+    }).json()
+    workspace_id, agent_id, task_id = client.workspace_id, agent["id"], agent["task_id"]
+    policy = client.post(f"/api/v1/workspaces/{workspace_id}/policies", headers={"X-CSRF-Token": client.csrf}, json={
+        "name": "Scope boundary policy", "agent_id": agent_id, "task_id": task_id,
+        "document": {"version": 1, "rules": [
+            {"operation": "read", "path": "read.txt", "decision": "ALLOW"},
+            {"operation": "write", "path": "write.txt", "decision": "ALLOW"},
+        ]},
+    })
+    assert policy.status_code == 201, policy.text
+    issued = client.post(f"/api/v1/workspaces/{workspace_id}/agents/{agent_id}/tasks/{task_id}/credentials",
+        headers={"X-CSRF-Token": client.csrf}, json={"name": "scope regression credential"})
+    assert issued.status_code == 201, issued.text
+    credential_id = UUID(issued.json()["credential_id"])
+    principal = AgentPrincipal(credential_id, UUID(workspace_id), UUID(agent_id), UUID(task_id),
+                               ("runtime:read", "runtime:write"))
+    endpoint = f"/api/v1/workspaces/{workspace_id}/agent-runtime/agents/{agent_id}/tasks/{task_id}/actions"
+    headers = {"Authorization": f"Bearer {issued.json()['token']}"}
+    admin = create_engine(os.environ["WATCHTOWER_TEST_ADMIN_DATABASE_URL"])
+
+    def set_scopes(value):
+        with admin.begin() as connection:
+            updated = connection.execute(
+                text("UPDATE agent_credentials SET scopes=CAST(:scopes AS jsonb) WHERE id=:id"),
+                {"scopes": json.dumps(value), "id": str(credential_id)},
+            )
+            assert updated.rowcount == 1
+
+    def runtime_request(operation, target):
+        return client.post(endpoint, headers=headers, json={"agent_id": agent_id, "task_id": task_id,
+            "operation": operation, "target": target, "content": "scope checked"})
+
+    try:
+        set_scopes(["runtime:read"])
+        assert runtime_request("read", "read.txt").json()["decision"] == "ALLOW"
+        assert runtime_request("write", "write.txt").status_code == 403
+
+        set_scopes(["runtime:write"])
+        assert runtime_request("write", "write.txt").json()["decision"] == "ALLOW"
+        assert runtime_request("read", "read.txt").status_code == 403
+
+        # A direct gateway call must apply the persisted scope even when its
+        # caller supplies a stale AgentPrincipal with broader cached scopes.
+        for invalid_scopes in (None, [], {}, "runtime:write", 7,
+                               ["runtime:write", "runtime:write"],
+                               ["runtime:admin"], ["runtime:write", "runtime:admin"]):
+            set_scopes(invalid_scopes)
+            with get_session_factory()() as db:
+                result = authorize_runtime_operation(db, principal, UUID(workspace_id), UUID(agent_id),
+                    UUID(task_id), "write", "write.txt")
+                assert result.decision == "BLOCK", repr(invalid_scopes)
+
+        # Simulate a scope narrowing after authentication and initial evaluation,
+        # but before dispatch. Dispatch must reload the persisted scope and deny.
+        set_scopes(["runtime:write"])
+        with get_session_factory()() as db:
+            evaluated = evaluate_runtime_request(db, principal, UUID(workspace_id), UUID(agent_id),
+                UUID(task_id), "write", "write.txt", content="must not dispatch")
+            assert evaluated.decision == "ALLOW"
+            db.commit()
+        set_scopes(["runtime:read"])
+        with get_session_factory()() as db:
+            result = dispatch_runtime_operation(db, principal, UUID(workspace_id), UUID(agent_id), UUID(task_id),
+                "write", "write.txt", "must not dispatch", [])
+            assert result.decision == "BLOCK"
+            assert result.enforcement_status == "NOT_EXECUTED"
+            db.rollback()
+    finally:
+        admin.dispose()
 
 def test_metrics_and_early_access_are_private_api_only(client):
     headers = {"X-Watchtower-Workspace": client.workspace_id}

@@ -139,8 +139,11 @@ def get_agent_principal(workspace_id: UUID, agent_id: UUID, task_id: UUID,
         raise HTTPException(status_code=401, detail="Agent authentication required",
                             headers={"WWW-Authenticate": "Bearer"})
     credential.last_used_at = now
-    return AgentPrincipal(credential.id, workspace_id, agent_id, task_id,
-                          tuple(credential.scopes or ()))
+    # Keep the route's early scope rejection fail-closed for malformed JSON.
+    # The authorization gateway independently validates the persisted value.
+    scopes = credential.scopes
+    early_scopes = tuple(scopes) if isinstance(scopes, list) else ()
+    return AgentPrincipal(credential.id, workspace_id, agent_id, task_id, early_scopes)
 
 
 def verify_csrf(request: Request, principal: Principal) -> None:
@@ -178,8 +181,18 @@ def revoke_session(db: Session, principal: Principal) -> None:
 
 def create_email_action(db: Session, user: User, purpose: str, *, invitation_id: Optional[UUID] = None, workspace_id: Optional[UUID] = None) -> str:
     from .db_models import EmailActionToken
+    now = datetime.now(timezone.utc)
+    if purpose == "password_reset":
+        # Serialize reset-link issuance per user and invalidate every older
+        # outstanding reset token before creating the replacement.
+        db.execute(select(User.id).where(User.id == user.id).with_for_update())
+        db.execute(update(EmailActionToken).where(
+            EmailActionToken.user_id == user.id,
+            EmailActionToken.purpose == "password_reset",
+            EmailActionToken.consumed_at.is_(None),
+        ).values(consumed_at=now))
     raw = new_opaque_token()
     db.add(EmailActionToken(id=uuid4(), user_id=user.id, token_hash=hash_token(raw), purpose=purpose,
                             workspace_id=workspace_id, workspace_invitation_id=invitation_id,
-                            expires_at=datetime.now(timezone.utc) + timedelta(hours=24)))
+                            expires_at=now + timedelta(hours=24)))
     return raw
