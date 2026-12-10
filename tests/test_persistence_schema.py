@@ -14,7 +14,9 @@ def test_phase_one_schema_keeps_identity_and_authority_separate():
     assert "agent_id" in Base.metadata.tables["tasks"].c
     assert "task_id" in Base.metadata.tables["policy_versions"].c
     assert "current_version_id" in Base.metadata.tables["policies"].c
-    assert "secret_hash" in Base.metadata.tables["agent_credentials"].c
+    assert {"secret_hash", "task_id", "scopes", "revoked_at", "expires_at"}.issubset(
+        Base.metadata.tables["agent_credentials"].c.keys())
+    assert "requested_by_credential_id" in Base.metadata.tables["review_requests"].c
     assert "parent_event_id" in Base.metadata.tables["audit_events"].c
     assert "delegated_by_agent_id" in Base.metadata.tables["audit_events"].c
 

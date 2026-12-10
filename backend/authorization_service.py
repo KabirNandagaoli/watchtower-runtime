@@ -13,9 +13,9 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from .auth_service import Principal
+from .auth_service import AgentPrincipal, Principal
 from .db import set_security_context
-from .db_models import Agent, AuditEvent, Policy, PolicyVersion, ReviewRequest, Task, Workspace, WorkspaceMember
+from .db_models import Agent, AgentCredential, AuditEvent, Policy, PolicyVersion, ReviewRequest, Task, Workspace, WorkspaceMember
 from .permissions import has_permission
 from runtime.linux_runtime import normalize_relative_path
 
@@ -81,7 +81,7 @@ def _is_expired(value: datetime | None, now: datetime) -> bool:
 
 def authorize_runtime_operation(
     db: Session,
-    principal: Principal,
+    principal: Principal | AgentPrincipal,
     workspace_id: UUID,
     agent_id: UUID,
     task_id: UUID,
@@ -99,18 +99,31 @@ def authorize_runtime_operation(
     task, agent, or membership row, so a concurrent change is ordered before or
     after a dispatch rather than silently reusing stale authority.
     """
-    set_security_context(db, user_id=principal.user.id, workspace_id=workspace_id)
-    membership = db.scalar(select(WorkspaceMember).where(
-        WorkspaceMember.workspace_id == workspace_id,
-        WorkspaceMember.user_id == principal.user.id,
-        WorkspaceMember.status == "active",
-    ).with_for_update())
+    user_id = principal.user.id if isinstance(principal, Principal) else None
+    set_security_context(db, user_id=user_id, workspace_id=workspace_id)
+    if isinstance(principal, AgentPrincipal):
+        credential = db.scalar(select(AgentCredential).where(
+            AgentCredential.id == principal.credential_id,
+            AgentCredential.workspace_id == workspace_id,
+            AgentCredential.agent_id == agent_id,
+            AgentCredential.task_id == task_id,
+        ).with_for_update())
+        if (credential is None or credential.revoked_at is not None
+                or (credential.expires_at is not None and credential.expires_at <= datetime.now(timezone.utc))):
+            raise HTTPException(status_code=403, detail="Agent credential was revoked or expired")
+        membership = None
+    else:
+        membership = db.scalar(select(WorkspaceMember).where(
+            WorkspaceMember.workspace_id == workspace_id,
+            WorkspaceMember.user_id == user_id,
+            WorkspaceMember.status == "active",
+        ).with_for_update())
     workspace = db.scalar(select(Workspace).where(
         Workspace.id == workspace_id, Workspace.status == "active",
     ).with_for_update())
-    if membership is None or workspace is None:
+    if workspace is None or (isinstance(principal, Principal) and membership is None):
         raise HTTPException(status_code=404, detail="Workspace not found")
-    if not has_permission(membership.role, "agent:use"):
+    if isinstance(principal, Principal) and not has_permission(membership.role, "agent:use"):
         raise HTTPException(status_code=403, detail="Workspace permission denied")
 
     agent = db.scalar(select(Agent).where(

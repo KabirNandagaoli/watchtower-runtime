@@ -91,6 +91,140 @@ def test_runtime_action_is_honestly_audited(client):
     body=denied.json()
     assert body["decision"]=="BLOCK" and body["enforcement_status"]=="NOT_EXECUTED" and body["actual_result"] is None
 
+
+def test_task_scoped_agent_credential_runs_through_gateway_and_is_revocable(client):
+    human_headers = {"X-Watchtower-Workspace": client.workspace_id, "X-CSRF-Token": client.csrf}
+    agent = client.post("/api/agents", headers=human_headers, json={
+        "name": "SDK Agent", "purpose": "Integration test", "task": "Use the scoped runtime",
+        "permissions": ["workspace:read", "workspace:write"],
+        "allowed_paths": ["allowed.txt", "blocked.txt", "review.txt"],
+    }).json()
+    workspace = client.workspace_id
+    task_id = agent["task_id"]
+    policy = client.post(f"/api/v1/workspaces/{workspace}/policies", headers={"X-CSRF-Token": client.csrf}, json={
+        "name": "SDK scoped policy", "agent_id": agent["id"], "task_id": task_id,
+        "document": {"version": 1, "rules": [
+            {"operation": "read", "path": "allowed.txt", "decision": "ALLOW"},
+            {"operation": "write", "path": "allowed.txt", "decision": "ALLOW"},
+            {"operation": "write", "path": "blocked.txt", "decision": "BLOCK"},
+            {"operation": "write", "path": "review.txt", "decision": "REVIEW"},
+        ]},
+    })
+    assert policy.status_code == 201, policy.text
+    issue = client.post(f"/api/v1/workspaces/{workspace}/agents/{agent['id']}/tasks/{task_id}/credentials",
+        headers={"X-CSRF-Token": client.csrf}, json={"name": "pytest SDK", "expires_in_days": 10})
+    assert issue.status_code == 201, issue.text
+    assert issue.headers.get("cache-control") == "no-store"
+    body = issue.json()
+    assert body["token"].startswith("wt_agent_")
+    token = body.pop("token")
+    agent_headers = {"Authorization": f"Bearer {token}"}
+    endpoint = f"/api/v1/workspaces/{workspace}/agent-runtime/agents/{agent['id']}/tasks/{task_id}/actions"
+
+    def action(operation, target, content="", approval_request_id=None):
+        return client.post(endpoint, headers=agent_headers, json={"agent_id": agent["id"],
+            "task_id": task_id, "operation": operation, "target": target, "content": content,
+            "approval_request_id": approval_request_id})
+
+    allowed = action("write", "allowed.txt", "from SDK")
+    assert allowed.status_code == 200, allowed.text
+    assert allowed.json()["decision"] == "ALLOW"
+    assert allowed.json()["actual_result"] == "WRITTEN"
+    readback = client.post(endpoint, headers=agent_headers, json={"agent_id": agent["id"],
+        "task_id": task_id, "operation": "read", "target": "allowed.txt"})
+    assert readback.status_code == 200 and readback.json()["decision"] == "ALLOW"
+    assert readback.json()["details"]["output"] == "from SDK"
+    blocked = action("write", "blocked.txt", "must not run")
+    assert blocked.status_code == 200
+    assert blocked.json()["decision"] == "BLOCK"
+    assert blocked.json()["enforcement_status"] == "NOT_EXECUTED"
+    assert blocked.json()["actual_result"] is None
+    review = action("write", "review.txt", "wait for a human")
+    assert review.status_code == 200
+    assert review.json()["decision"] == "REVIEW"
+    assert review.json()["enforcement_status"] == "PENDING_APPROVAL"
+    queue = client.get(f"/api/v1/workspaces/{workspace}/authorization/reviews").json()
+    pending = next(row for row in queue if row["id"] == review.json()["review_request_id"])
+    approved = client.post(f"/api/v1/workspaces/{workspace}/authorization/reviews/{pending['id']}/approve",
+        headers={"X-CSRF-Token": client.csrf}, json={"reason": "Approve exact SDK integration-test write"})
+    assert approved.status_code == 200 and approved.json()["status"] == "approved"
+    resumed = action("write", "review.txt", "wait for a human", review.json()["review_request_id"])
+    assert resumed.status_code == 200 and resumed.json()["decision"] == "ALLOW"
+    assert resumed.json()["actual_result"] == "WRITTEN"
+
+    audit = client.get(f"/api/v1/workspaces/{workspace}/audit-events").json()
+    sdk_review = next(row for row in audit if row["id"] == review.json()["id"])
+    assert sdk_review["actor_type"] == "agent"
+    assert sdk_review["actor_credential_id"] == body["credential_id"]
+
+    # Dispose and recreate the DB engine/client to prove credentials, policies,
+    # and task identity were persisted rather than held in process memory.
+    clear_cached_database_resources()
+    with TestClient(app) as restarted_client:
+        persisted = restarted_client.post(endpoint, headers=agent_headers, json={"agent_id": agent["id"],
+            "task_id": task_id, "operation": "write", "target": "allowed.txt", "content": "after app restart"})
+    assert persisted.status_code == 200
+    assert persisted.json()["actual_result"] == "WRITTEN"
+
+    other_agent = client.post("/api/agents", headers=human_headers, json={
+        "name": "Different SDK Agent", "purpose": "Isolation check", "task": "Different identity",
+        "permissions": ["workspace:write"], "allowed_paths": ["allowed.txt"],
+    }).json()
+    other_credential = client.post(
+        f"/api/v1/workspaces/{workspace}/agents/{other_agent['id']}/tasks/{other_agent['task_id']}/credentials",
+        headers={"X-CSRF-Token": client.csrf}, json={"name": "Policy-scope isolation", "expires_in_days": 10})
+    assert other_credential.status_code == 201, other_credential.text
+    other_endpoint = f"/api/v1/workspaces/{workspace}/agent-runtime/agents/{other_agent['id']}/tasks/{other_agent['task_id']}/actions"
+    wrong_policy_scope = client.post(other_endpoint,
+        headers={"Authorization": f"Bearer {other_credential.json()['token']}"},
+        json={"agent_id": other_agent["id"], "task_id": other_agent["task_id"],
+              "operation": "write", "target": "allowed.txt", "content": "another agent's policy must not apply"})
+    assert wrong_policy_scope.status_code == 200
+    assert wrong_policy_scope.json()["decision"] == "BLOCK"
+    assert wrong_policy_scope.json()["enforcement_status"] == "NOT_EXECUTED"
+    assert wrong_policy_scope.json()["actual_result"] is None
+
+    other_task = client.post(f"/api/v1/workspaces/{workspace}/agents/{agent['id']}/tasks",
+        headers={"X-CSRF-Token": client.csrf}, json={"name": "Uncredentialed task",
+        "description": "Task isolation check", "authority_context": {
+            "permissions": ["workspace:write"], "allowed_paths": ["allowed.txt"]}}).json()
+    other_task_endpoint = f"/api/v1/workspaces/{workspace}/agent-runtime/agents/{agent['id']}/tasks/{other_task['id']}/actions"
+    assert client.post(other_task_endpoint, headers=agent_headers, json={"agent_id": agent["id"],
+        "task_id": other_task["id"], "operation": "write", "target": "allowed.txt", "content": "x"}).status_code == 401
+    mismatch = client.post(endpoint, headers=agent_headers, json={"agent_id": agent["id"],
+        "task_id": str(__import__("uuid").uuid4()), "operation": "write", "target": "allowed.txt", "content": "x"})
+    assert mismatch.status_code == 403
+    assert client.post(other_endpoint, headers=agent_headers, json={"agent_id": other_agent["id"],
+        "task_id": other_agent["task_id"], "operation": "write", "target": "allowed.txt", "content": "x"}).status_code == 401
+    wrong_workspace = endpoint.replace(workspace, str(__import__("uuid").uuid4()))
+    assert client.post(wrong_workspace, headers=agent_headers, json={"agent_id": agent["id"],
+        "task_id": task_id, "operation": "write", "target": "allowed.txt", "content": "x"}).status_code == 401
+    unauthenticated = TestClient(app).post(f"/api/v1/workspaces/{workspace}/runtime/actions",
+        headers=agent_headers, json={"agent_id": agent["id"], "task_id": task_id,
+        "operation": "write", "target": "allowed.txt", "content": "x"})
+    assert unauthenticated.status_code == 401
+    assert client.post(endpoint, headers=agent_headers, json={"agent_id": agent["id"],
+        "task_id": task_id, "operation": "execute", "target": "process", "command": ["id"]}).status_code == 422
+    revocation = client.post(f"/api/v1/workspaces/{workspace}/agents/{agent['id']}/tasks/{task_id}/credentials/{body['credential_id']}/revoke",
+        headers={"X-CSRF-Token": client.csrf})
+    assert revocation.status_code == 200 and revocation.json()["status"] == "revoked"
+    assert action("write", "allowed.txt", "after revocation").status_code == 401
+
+    expiring = client.post(f"/api/v1/workspaces/{workspace}/agents/{agent['id']}/tasks/{task_id}/credentials",
+        headers={"X-CSRF-Token": client.csrf}, json={"name": "expiring SDK credential", "expires_in_days": 1})
+    assert expiring.status_code == 201
+    admin = create_engine(os.environ["WATCHTOWER_TEST_ADMIN_DATABASE_URL"])
+    try:
+        with admin.begin() as connection:
+            connection.execute(text("UPDATE agent_credentials SET expires_at=now()-interval '1 second' WHERE id=:id"),
+                               {"id": expiring.json()["credential_id"]})
+    finally:
+        admin.dispose()
+    expired_response = client.post(endpoint, headers={"Authorization": f"Bearer {expiring.json()['token']}"},
+        json={"agent_id": agent["id"], "task_id": task_id, "operation": "write",
+              "target": "allowed.txt", "content": "expired authority"})
+    assert expired_response.status_code == 401
+
 def test_metrics_and_early_access_are_private_api_only(client):
     headers = {"X-Watchtower-Workspace": client.workspace_id}
     before=client.get("/api/product-metrics", headers=headers).json()["runtime_actions_attempted"]

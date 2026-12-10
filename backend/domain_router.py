@@ -8,20 +8,21 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID, uuid4, uuid5, NAMESPACE_URL
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy import select, func, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from .auth_service import Principal, get_current_principal, verify_csrf
+from .auth_service import AgentPrincipal, Principal, get_agent_principal, get_current_principal, verify_csrf
 from .db import get_db, set_security_context
-from .db_models import Agent as AgentRecord, AuditEvent, Policy, PolicyVersion, ReviewRequest, Task
-from .domain_schemas import AgentCreate as AgentInput, PolicyCreate, PolicyVersionCreate, ReviewDecision, RuntimeAction, TaskCreate
+from .db_models import Agent as AgentRecord, AgentCredential, AuditEvent, Policy, PolicyVersion, ReviewRequest, Task
+from .domain_schemas import AgentCreate as AgentInput, AgentCredentialCreate, PolicyCreate, PolicyVersionCreate, ReviewDecision, RuntimeAction, TaskCreate
 from .models import ActionRequest
 from .authorization_service import runtime_request_digest, validate_policy_document
 from .execution_gateway import DispatchResult, dispatch_runtime_operation, evaluate_runtime_request
 from .workspace_service import add_human_audit, require_workspace
+from .security import hash_token, new_opaque_token
 
 router = APIRouter(prefix="/api/v1/workspaces/{workspace_id}", tags=["workspace-domain"])
 
@@ -61,16 +62,20 @@ def _get_agent_task(db: Session, workspace_id: UUID, agent_id: UUID, task_id: UU
     return agent, task
 
 
-def _record_event(db: Session, *, workspace_id: UUID, principal: Principal, agent_id: UUID,
+def _record_event(db: Session, *, workspace_id: UUID, principal: Principal | AgentPrincipal, agent_id: UUID,
                   task_id: UUID | None, action: str, target: str, decision: str,
                   enforcement: str, actual_result: str | None, reason: str,
                   rule_id: str | None, details: dict[str, Any] | None = None,
                   policy_version_id: UUID | None = None, event_type: str | None = None,
                   correlation_id: UUID | None = None, parent_event_id: UUID | None = None,
                   event_id: UUID | None = None) -> AuditEvent:
+    is_agent = isinstance(principal, AgentPrincipal)
     event = AuditEvent(
-        id=event_id or uuid4(), workspace_id=workspace_id, actor_user_id=principal.user.id,
-        actor_type="human", agent_id=agent_id, task_id=task_id,
+        id=event_id or uuid4(), workspace_id=workspace_id,
+        actor_user_id=None if is_agent else principal.user.id,
+        actor_type="agent" if is_agent else "human",
+        actor_credential_id=principal.credential_id if is_agent else None,
+        agent_id=agent_id, task_id=task_id,
         event_type=event_type or ("runtime.authorization" if enforcement != "CONTROL_PLANE" else "authorization.decision"),
         parent_event_id=parent_event_id,
         action=action[:80], target=_safe_audit_target(target), decision=decision,
@@ -90,15 +95,18 @@ def _review_details(content: str) -> dict[str, Any]:
 
 
 def _create_review_request(db: Session, *, workspace_id: UUID, review_event: AuditEvent,
-                           principal: Principal, agent_id: UUID, task_id: UUID,
+                           principal: Principal | AgentPrincipal, agent_id: UUID, task_id: UUID,
                            policy_id: UUID | None, policy_version_id: UUID | None,
                            operation: str, target: str, digest: str) -> ReviewRequest | None:
     if operation not in {"read", "write"} or policy_id is None or policy_version_id is None:
         return None
     now = datetime.now(timezone.utc)
+    is_agent = isinstance(principal, AgentPrincipal)
     request = ReviewRequest(id=uuid4(), workspace_id=workspace_id, review_event_id=review_event.id,
                             agent_id=agent_id, task_id=task_id, policy_id=policy_id,
-                            policy_version_id=policy_version_id, requested_by_user_id=principal.user.id,
+                            policy_version_id=policy_version_id,
+                            requested_by_user_id=None if is_agent else principal.user.id,
+                            requested_by_credential_id=principal.credential_id if is_agent else None,
                             operation=operation, target=target, request_digest=digest, status="pending",
                             created_at=now, expires_at=now + timedelta(days=7))
     db.add(request)
@@ -352,7 +360,9 @@ def list_audit_events(workspace_id: UUID, limit: int = 100,
     rows = db.scalars(select(AuditEvent).where(AuditEvent.workspace_id == workspace_id)
                       .order_by(AuditEvent.occurred_at.desc()).limit(limit)).all()
     return [{"id": str(e.id), "timestamp": e.occurred_at.isoformat(), "actor_user_id": str(e.actor_user_id) if e.actor_user_id else None,
-             "actor_type": e.actor_type, "agent_id": str(e.agent_id) if e.agent_id else None,
+             "actor_type": e.actor_type,
+             "actor_credential_id": str(e.actor_credential_id) if e.actor_credential_id else None,
+             "agent_id": str(e.agent_id) if e.agent_id else None,
              "task_id": str(e.task_id) if e.task_id else None,
              "parent_event_id": str(e.parent_event_id) if e.parent_event_id else None,
              "correlation_id": str(e.correlation_id),
@@ -363,23 +373,83 @@ def list_audit_events(workspace_id: UUID, limit: int = 100,
              "details": e.details} for e in rows]
 
 
+@router.post("/agent-runtime/agents/{agent_id}/tasks/{task_id}/actions")
+def agent_runtime_action(workspace_id: UUID, agent_id: UUID, task_id: UUID, payload: RuntimeAction,
+                         principal: AgentPrincipal = Depends(get_agent_principal),
+                         db: Session = Depends(get_db)):
+    if payload.agent_id != str(agent_id) or payload.task_id != str(task_id):
+        raise HTTPException(status_code=403, detail="Request context does not match the agent credential")
+    if payload.operation not in {"read", "write"}:
+        raise HTTPException(status_code=422, detail="Only task-scoped file operations are supported")
+    if f"runtime:{payload.operation}" not in principal.scopes:
+        raise HTTPException(status_code=403, detail="Agent credential does not grant this operation")
+    return _runtime_action_core(workspace_id, payload, principal, db)
+
+
+@router.post("/agents/{agent_id}/tasks/{task_id}/credentials", status_code=201)
+def create_agent_credential(workspace_id: UUID, agent_id: UUID, task_id: UUID,
+                            payload: AgentCredentialCreate, request: Request, response: Response,
+                            principal: Principal = Depends(get_current_principal), db: Session = Depends(get_db)):
+    verify_csrf(request, principal)
+    require_workspace(db, principal, workspace_id, "agent:manage")
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+    agent, task = _get_agent_task(db, workspace_id, agent_id, task_id)
+    raw = "wt_agent_" + new_opaque_token()
+    now = datetime.now(timezone.utc)
+    credential = AgentCredential(id=uuid4(), workspace_id=workspace_id, agent_id=agent.id,
+        task_id=task.id, name=payload.name, secret_hash=hash_token(raw),
+        scopes=["runtime:read", "runtime:write"],
+        created_at=now, expires_at=now + timedelta(days=payload.expires_in_days))
+    db.add(credential)
+    add_human_audit(db, workspace_id=workspace_id, user_id=principal.user.id,
+        action="agent.credential.issue", target=str(credential.id), reason="Task-scoped agent credential issued",
+        result="CREDENTIAL_ISSUED", event_type="agent.credential_issued")
+    db.commit()
+    return {"credential_id": str(credential.id), "workspace_id": str(workspace_id),
+            "agent_id": str(agent.id), "task_id": str(task.id), "name": credential.name,
+            "expires_at": credential.expires_at.isoformat(), "token": raw}
+
+
+@router.post("/agents/{agent_id}/tasks/{task_id}/credentials/{credential_id}/revoke")
+def revoke_agent_credential(workspace_id: UUID, agent_id: UUID, task_id: UUID, credential_id: UUID,
+                            request: Request, principal: Principal = Depends(get_current_principal), db: Session = Depends(get_db)):
+    verify_csrf(request, principal)
+    require_workspace(db, principal, workspace_id, "agent:manage")
+    credential = db.scalar(select(AgentCredential).where(AgentCredential.workspace_id == workspace_id,
+        AgentCredential.agent_id == agent_id, AgentCredential.task_id == task_id,
+        AgentCredential.id == credential_id).with_for_update())
+    if credential is None:
+        raise HTTPException(status_code=404, detail="Agent credential not found")
+    if credential.revoked_at is None:
+        credential.revoked_at = datetime.now(timezone.utc)
+        add_human_audit(db, workspace_id=workspace_id, user_id=principal.user.id,
+            action="agent.credential.revoke", target=str(credential.id), reason="Task-scoped agent credential revoked",
+            result="CREDENTIAL_REVOKED", event_type="agent.credential_revoked")
+        db.commit()
+    return {"credential_id": str(credential.id), "status": "revoked"}
+
+
 @router.post("/runtime/actions")
 def run_runtime_action(workspace_id: UUID, payload: RuntimeAction, request: Request,
                        principal: Principal = Depends(get_current_principal), db: Session = Depends(get_db)):
     verify_csrf(request, principal)
     require_workspace(db, principal, workspace_id, "agent:use")
     try:
-        agent_id, task_id = UUID(payload.agent_id), UUID(payload.task_id)
+        UUID(payload.agent_id); UUID(payload.task_id)
     except ValueError:
         raise HTTPException(status_code=422, detail="Agent and task identifiers must be UUIDs") from None
+    return _runtime_action_core(workspace_id, payload, principal, db)
+
+
+def _runtime_action_core(workspace_id: UUID, payload: RuntimeAction,
+                         principal: Principal | AgentPrincipal, db: Session):
     try:
+        agent_id, task_id = UUID(payload.agent_id), UUID(payload.task_id)
         expected_version_id = UUID(payload.policy_version_id) if payload.policy_version_id else None
-    except ValueError:
-        raise HTTPException(status_code=422, detail="Policy version identifier must be a UUID") from None
-    try:
         approval_request_id = UUID(payload.approval_request_id) if payload.approval_request_id else None
     except ValueError:
-        raise HTTPException(status_code=422, detail="Approval request identifier must be a UUID") from None
+        raise HTTPException(status_code=422, detail="Runtime identifiers must be UUIDs") from None
     target = payload.target or " ".join(payload.command)
     try:
         authorization = evaluate_runtime_request(db, principal, workspace_id, agent_id, task_id,
@@ -467,13 +537,15 @@ def run_runtime_action(workspace_id: UUID, payload: RuntimeAction, request: Requ
         db.rollback()
         if exc.status_code not in {403, 404}:
             raise
-        set_security_context(db, user_id=principal.user.id, workspace_id=workspace_id)
+        set_security_context(db, user_id=principal.user.id if isinstance(principal, Principal) else None,
+                             workspace_id=workspace_id)
         result = DispatchResult("BLOCK", "NOT_EXECUTED", None,
                                 "Authority was revoked or became unavailable before dispatch",
                                 None, authorization.policy_version_id)
     except Exception:
         db.rollback()
-        set_security_context(db, user_id=principal.user.id, workspace_id=workspace_id)
+        set_security_context(db, user_id=principal.user.id if isinstance(principal, Principal) else None,
+                             workspace_id=workspace_id)
         result = None
 
     if result is None:

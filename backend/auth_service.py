@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from .config import get_settings
 from .db import get_db, set_security_context
-from .db_models import AuthRateLimit, AuthSession, User
+from .db_models import AgentCredential, AuthRateLimit, AuthSession, User
 from .security import hash_password, hash_token, new_opaque_token, token_matches, verify_password
 
 COOKIE_MAX_AGE_CAP = 60 * 60 * 24 * 30
@@ -26,6 +26,15 @@ _DUMMY_HASH = hash_password("watchtower-nonexistent-account-timing-check")
 class Principal:
     user: User
     auth_session: AuthSession
+
+
+@dataclass(frozen=True)
+class AgentPrincipal:
+    credential_id: UUID
+    workspace_id: UUID
+    agent_id: UUID
+    task_id: UUID
+    scopes: tuple[str, ...]
 
 
 def normalize_email(email: str) -> str:
@@ -105,6 +114,33 @@ def get_current_principal(request: Request, db: Session = Depends(get_db)) -> Pr
         raise HTTPException(status_code=401, detail="Authentication required")
     set_security_context(db, user_id=user.id, workspace_id=None)
     return Principal(user=user, auth_session=auth_session)
+
+
+def get_agent_principal(workspace_id: UUID, agent_id: UUID, task_id: UUID,
+                        request: Request, db: Session = Depends(get_db)) -> AgentPrincipal:
+    """Authenticate a task-scoped bearer credential, never a human cookie."""
+    from .db import set_security_context
+    from .security import hash_token
+    header = request.headers.get("authorization", "")
+    scheme, _, token = header.partition(" ")
+    if scheme.lower() != "bearer" or not token.startswith("wt_agent_") or len(token) > 256:
+        raise HTTPException(status_code=401, detail="Agent authentication required",
+                            headers={"WWW-Authenticate": "Bearer"})
+    set_security_context(db, user_id=None, workspace_id=workspace_id)
+    credential = db.scalar(select(AgentCredential).where(
+        AgentCredential.secret_hash == hash_token(token),
+        AgentCredential.workspace_id == workspace_id,
+        AgentCredential.agent_id == agent_id,
+        AgentCredential.task_id == task_id,
+    ))
+    now = datetime.now(timezone.utc)
+    if (credential is None or credential.revoked_at is not None
+            or (credential.expires_at is not None and credential.expires_at <= now)):
+        raise HTTPException(status_code=401, detail="Agent authentication required",
+                            headers={"WWW-Authenticate": "Bearer"})
+    credential.last_used_at = now
+    return AgentPrincipal(credential.id, workspace_id, agent_id, task_id,
+                          tuple(credential.scopes or ()))
 
 
 def verify_csrf(request: Request, principal: Principal) -> None:

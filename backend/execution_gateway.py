@@ -8,7 +8,7 @@ from fastapi import HTTPException
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from .auth_service import Principal
+from .auth_service import AgentPrincipal, Principal
 from .authorization_service import AuthorizationResult, authorize_runtime_operation, runtime_request_digest
 from .runtime_service import task_runtime
 
@@ -31,7 +31,7 @@ def _not_dispatched(authorization: AuthorizationResult) -> DispatchResult:
 
 
 def evaluate_runtime_request(
-    db: Session, principal: Principal, workspace_id: UUID, agent_id: UUID, task_id: UUID,
+    db: Session, principal: Principal | AgentPrincipal, workspace_id: UUID, agent_id: UUID, task_id: UUID,
     operation: str, target: str, expected_policy_version_id: UUID | None = None,
     content: str = "", command: list[str] | None = None,
     approval_request_id: UUID | None = None,
@@ -44,7 +44,7 @@ def evaluate_runtime_request(
 
 def dispatch_runtime_operation(
     db: Session,
-    principal: Principal,
+    principal: Principal | AgentPrincipal,
     workspace_id: UUID,
     agent_id: UUID,
     task_id: UUID,

@@ -51,3 +51,8 @@ class RuntimeAction(BaseModel):
 
 class ReviewDecision(BaseModel):
     reason: str = Field(default="", max_length=1000)
+
+
+class AgentCredentialCreate(BaseModel):
+    name: str = Field(min_length=2, max_length=100)
+    expires_in_days: int = Field(default=30, ge=1, le=90)

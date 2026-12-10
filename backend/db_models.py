@@ -128,11 +128,12 @@ class Agent(Base):
 
 
 class AgentCredential(Base):
-    """Credential storage foundation; credential issuance API is intentionally future scope."""
+    """Independent, revocable credential bound to one task in one workspace."""
     __tablename__ = "agent_credentials"
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
     workspace_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     agent_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    task_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     name: Mapped[str] = mapped_column(String(100), nullable=False)
     secret_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
     scopes: Mapped[list[str]] = mapped_column(JSON_VALUE, nullable=False, default=list)
@@ -140,7 +141,11 @@ class AgentCredential(Base):
     expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     last_used_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
-    __table_args__ = (ForeignKeyConstraint(["workspace_id", "agent_id"], ["agents.workspace_id", "agents.id"], ondelete="CASCADE", name="fk_agent_credentials_agent_workspace"), UniqueConstraint("workspace_id", "id", name="uq_agent_credentials_workspace_id"))
+    __table_args__ = (
+        ForeignKeyConstraint(["workspace_id", "agent_id"], ["agents.workspace_id", "agents.id"], ondelete="CASCADE", name="fk_agent_credentials_agent_workspace"),
+        ForeignKeyConstraint(["workspace_id", "agent_id", "task_id"], ["tasks.workspace_id", "tasks.agent_id", "tasks.id"], ondelete="CASCADE", name="fk_agent_credentials_task_context"),
+        UniqueConstraint("workspace_id", "id", name="uq_agent_credentials_workspace_id"),
+    )
 
 
 class Task(Base):
@@ -220,7 +225,8 @@ class ReviewRequest(Base):
     task_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     policy_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     policy_version_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
-    requested_by_user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
+    requested_by_user_id: Mapped[Optional[UUID]] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"))
+    requested_by_credential_id: Mapped[Optional[UUID]] = mapped_column(Uuid(as_uuid=True))
     operation: Mapped[str] = mapped_column(String(16), nullable=False)
     target: Mapped[str] = mapped_column(Text, nullable=False)
     request_digest: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -236,6 +242,8 @@ class ReviewRequest(Base):
         ForeignKeyConstraint(["workspace_id", "agent_id", "task_id"], ["tasks.workspace_id", "tasks.agent_id", "tasks.id"], ondelete="RESTRICT", name="fk_review_requests_task_context"),
         ForeignKeyConstraint(["workspace_id", "policy_id"], ["policies.workspace_id", "policies.id"], ondelete="RESTRICT", name="fk_review_requests_policy"),
         ForeignKeyConstraint(["workspace_id", "policy_id", "policy_version_id"], ["policy_versions.workspace_id", "policy_versions.policy_id", "policy_versions.id"], ondelete="RESTRICT", name="fk_review_requests_policy_version"),
+        ForeignKeyConstraint(["workspace_id", "requested_by_credential_id"], ["agent_credentials.workspace_id", "agent_credentials.id"], name="fk_review_requests_requesting_credential"),
+        CheckConstraint("(requested_by_user_id IS NOT NULL) <> (requested_by_credential_id IS NOT NULL)", name="ck_review_requests_single_requester"),
         CheckConstraint("operation IN ('read','write')", name="ck_review_requests_operation"),
         CheckConstraint("status IN ('pending','approved','rejected','consumed','expired')", name="ck_review_requests_status"),
         CheckConstraint("length(request_digest) = 64", name="ck_review_requests_digest"),

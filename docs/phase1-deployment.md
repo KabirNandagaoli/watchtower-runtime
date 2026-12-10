@@ -68,6 +68,16 @@ The normal web API does not expose unauthenticated agent, runtime, metric, or au
 
 ## Release scope and limitations
 
+### Task-scoped agent credentials and SDK
+
+After migration `0004_agent_credentials`, an owner/admin with `agent:manage` may issue a credential for one workspace, agent, and task using `POST /api/v1/workspaces/{workspace_id}/agents/{agent_id}/tasks/{task_id}/credentials`. The generated opaque token is returned once; only its SHA-256 hash is stored. Tokens expire within 90 days and can be revoked through the corresponding credential revocation endpoint. Human browser sessions and CSRF cookies are never accepted as agent credentials.
+
+Agent requests use `Authorization: Bearer wt_agent_…` at `/api/v1/workspaces/{workspace_id}/agent-runtime/agents/{agent_id}/tasks/{task_id}/actions`. The route requires the credential's exact workspace/agent/task context and operation scope. The shared gateway locks and revalidates the credential together with current workspace, agent, task, and policy before dispatch. Audit events attribute SDK-originated requests to the credential ID. Requests support task-scoped file reads/writes only; arbitrary process execution remains disabled.
+
+The minimal TypeScript client is in `sdk/`. Until registry publication, install it from a repository checkout with `npm install /path/to/watchtower-runtime/sdk`. `sdk/README.md` documents credential issuance, secure environment configuration, ALLOW/BLOCK/REVIEW behavior, and exact approval resubmission. Keep an SDK timeout classified as uncertain; inspect its audit attempt before retrying.
+
+Migration `0004_agent_credentials` adds task binding to credentials and permits agent credentials to be attributable as REVIEW requesters. Apply it through the same separate migration role process as other schema changes.
+
 Runtime policy documents use version 1 with exact file paths and explicit `read`/`write` rules. Each runtime request must identify its agent and task. The API requires one active policy for that exact context, a valid current immutable version checksum, an active unexpired task and agent, and matching task permission/path authority. Missing or inconsistent authorization state denies dispatch.
 
 All runtime routes use the same execution gateway. An ALLOW decision and `DISPATCH_PENDING` attempt are persisted before dispatch. The gateway then revalidates under PostgreSQL row locks and holds workspace, membership, agent, task, and policy locks through only the bounded local file operation and outcome commit. Policy version updates lock the policy row; task-policy creation locks the task row; revocation locks the affected record. If a change wins before revalidation, dispatch is denied. If dispatch already holds the lock, the change waits until that local operation commits. No database lock is held across process execution, network calls, or a long-running worker.
