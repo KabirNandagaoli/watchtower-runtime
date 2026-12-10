@@ -7,7 +7,7 @@ This is an execution checklist, not evidence that a production environment exist
 | Control | Status | Evidence / remaining gap |
 | --- | --- | --- |
 | Human authentication | **Implemented; locally tested** | Argon2 password hashes, invitation verification, revocable server-side sessions, CSRF, one-time owner bootstrap, login throttling. Production mail/provider config remains unverified. |
-| Agent credential lifecycle | **Partially implemented** | Independent hash-only bearer credentials, one workspace/agent/task binding, expiry up to 90 days, owner/admin revocation, audit attribution. Credential rotation is manual: issue a replacement, update the agent secret, verify, then revoke the old token; no overlap/rotation endpoint or list UI exists. |
+| Agent credential lifecycle | **Partially implemented** | Independent hash-only bearer credentials, one workspace/agent/task binding, expiry up to 90 days, metadata list, one-time token display, owner/admin revocation, and audit attribution. Credential rotation remains manual: issue a replacement, update the agent secret, verify it, then revoke the old token; no overlap/rotation endpoint exists. |
 | Agent credential rate limiting | **Missing** | Login is throttled; agent bearer requests do not have per-credential/IP quotas or abuse alerts. The tokens have high entropy, but that does not replace operational rate limits. |
 | Workspace isolation | **Implemented in application; production configuration unverified** | Scoped queries and PostgreSQL RLS are tested locally. Production role grants, provider topology and equivalent role tests remain a release gate. |
 | Policy enforcement | **Implemented for task-scoped file operations** | Current immutable policy version and task/agent/credential status are revalidated through the gateway before dispatch. Execute/process is blocked. |
@@ -17,7 +17,7 @@ This is an execution checklist, not evidence that a production environment exist
 | Backups and recovery | **Missing evidence** | No production backup target, retention, RPO/RTO, or restore drill exists. |
 | Monitoring and logging | **Partial** | Health endpoint checks PostgreSQL only. No configured SMTP/runtime/reconciliation alerts or production log retention/redaction review. |
 | API security | **Partially implemented** | Human and agent authentication are separate; runtime routes use the gateway. Agent API quotas, production ingress controls, and external penetration testing remain. |
-| Automated browser regression | **Implemented; local suite run passed** | Node Playwright suite exercised landing, login/logout, workspace creation/selection, agent/policy setup, Security Lab, ALLOW/BLOCK/REVIEW, approval, and audit. Invitation verification still needs a dedicated test mail flow. |
+| Automated browser regression | **Implemented; local suite run passed** | Node Playwright suite exercised public/app logo routes, invalid/successful login, browser history, dashboard, workspace creation/cancel/switching, agent and task creation/disable, policy versions, real ALLOW/BLOCK/REVIEW, exact approval/resubmission, audit search, credential issue/revoke, logout, and responsive navigation. Invitation verification still needs a dedicated test mail flow. |
 | Production deployment | **Missing** | No hosting/database/mail provider, production credentials/domain, migration execution, deployment approval, or deployment has occurred. |
 
 ## Hosting, transport, and secrets
@@ -59,7 +59,7 @@ This is an execution checklist, not evidence that a production environment exist
 - [x] Run `node --test tests/e2e/browser-regression.test.mjs` against the disposable local service; outcome: 1 passed.
 - [ ] Run the optional invitation registration browser test with a dedicated test mail sink/provider.
 - [x] Test public landing, login/logout, workspace creation/selection, agent/task/policy setup, Security Lab, ALLOW/BLOCK/REVIEW, approval/resubmission, and audit visibility in browser automation.
-- [ ] Confirm no visual stylesheet/design changes relative to the approved Developer Beta design.
+- [x] Capture current landing, dashboard, agent, policy, and Security Lab screenshots from the isolated local browser run; screenshots are review artifacts, not a production design approval.
 - [ ] Configure alerts for API/database errors, SMTP failure, stale pending reviews, `DISPATCH_PENDING` attempts, uncertain outcomes, and repeated authentication failures.
 - [ ] Assign and test an operator-controlled job for review expiry and pending-attempt reconciliation; verify it never retries or reports uncertain work as success.
 - [ ] Ensure logs exclude authorization headers, bearer credentials, session cookies, invitation/reset URLs, and sensitive request content.
@@ -74,4 +74,6 @@ This is an execution checklist, not evidence that a production environment exist
 
 ## Current evidence and blockers
 
-The local PostgreSQL suite verifies the application role and policy/runtime behavior, and the SDK backend integration has PostgreSQL coverage. The Node browser regression suite passed against a disposable local service; production provider selection, credentials, domain, SMTP, backup destination, restore drill, and release approval are not present. Invitation registration via a browser test still requires a dedicated test mail flow. `/healthz` only verifies a database query; SMTP health and operational scheduler health are not covered. No production deployment has been performed.
+On 2026-12-10, the PostgreSQL-backed suite completed with 24 passed and 1 skipped; the skip is the optional Python invitation-mail/browser test. The Node browser regression completed with 1 passed and exercised the live gateway and revocation against an isolated local PostgreSQL clone. SDK tests completed with 3 passed; TypeScript compilation, Python compilation, `git diff --check`, and Alembic `current` passed (`0004_agent_credentials`, head). The existing `watchtower_phase1_test` database was not used as a destructive test target; verification ran on separately created clones.
+
+Production provider selection, credentials, domain, SMTP, backup destination, restore drill, and release approval are not present. Invitation registration through browser automation still needs a dedicated test-mail flow. `/healthz` only verifies a database query; SMTP health and operational scheduler health are not covered. No production deployment has been performed.

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import os
 import subprocess
 import hashlib
 import json
@@ -74,8 +75,10 @@ def _take_mail_token(server: _MailServer, expected_route: str) -> str:
 
 
 def test_bootstrap_invite_verify_login_csrf_and_role_access(monkeypatch, tmp_path):
-    test_db_url = "postgresql+psycopg://watchtower_app@127.0.0.1:55432/watchtower_phase1_test"
-    admin_db_url = "postgresql+psycopg://postgres@127.0.0.1:55432/watchtower_phase1_test"
+    test_db_url = os.getenv("WATCHTOWER_TEST_DATABASE_URL")
+    admin_db_url = os.getenv("WATCHTOWER_TEST_ADMIN_DATABASE_URL")
+    if not test_db_url or not admin_db_url:
+        raise RuntimeError("Set WATCHTOWER_TEST_DATABASE_URL and WATCHTOWER_TEST_ADMIN_DATABASE_URL to a disposable database")
     bootstrap_secret = "local-test-only-" + hash_token("generated-for-this-test-run")
     monkeypatch.setenv("DATABASE_URL", test_db_url)
     monkeypatch.setenv("WATCHTOWER_ENV", "test")

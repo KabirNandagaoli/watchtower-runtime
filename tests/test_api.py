@@ -83,6 +83,27 @@ def test_create_agent_compile_and_log_action(client):
     assert simulation.json()["details"]["simulation"] is True
     assert simulation.json()["enforcement_status"] == "NOT_EXECUTED"
 
+
+def test_agent_listing_deduplicates_agents_with_multiple_tasks(client):
+    headers = {"X-Watchtower-Workspace": client.workspace_id, "X-CSRF-Token": client.csrf}
+    agent = client.post("/api/agents", headers=headers, json={
+        "name": "Multi Task Agent", "purpose": "Verify one row per agent", "task": "First task",
+    }).json()
+    second = client.post(
+        f"/api/v1/workspaces/{client.workspace_id}/agents/{agent['id']}/tasks",
+        headers=headers,
+        json={"name": "Second task", "description": "Separate authority", "authority_context": {
+            "permissions": ["workspace:read"], "allowed_paths": ["readme.md"],
+        }},
+    )
+    assert second.status_code == 201
+    listed = client.get(f"/api/v1/workspaces/{client.workspace_id}/agents", headers=headers)
+    assert listed.status_code == 200
+    rows = [row for row in listed.json() if row["id"] == agent["id"]]
+    assert len(rows) == 1
+    assert rows[0]["task_id"] == agent["task_id"]
+
+
 def test_runtime_action_is_honestly_audited(client):
     headers = {"X-Watchtower-Workspace": client.workspace_id, "X-CSRF-Token": client.csrf}
     agent = client.post("/api/agents", headers=headers, json={"name":"Runtime Agent", "purpose":"Test runtime", "task":"Test boundary"}).json()
@@ -117,6 +138,12 @@ def test_task_scoped_agent_credential_runs_through_gateway_and_is_revocable(clie
     assert issue.headers.get("cache-control") == "no-store"
     body = issue.json()
     assert body["token"].startswith("wt_agent_")
+    credential_list = client.get(
+        f"/api/v1/workspaces/{workspace}/agents/{agent['id']}/tasks/{task_id}/credentials",
+        headers={"X-Watchtower-Workspace": workspace})
+    assert credential_list.status_code == 200
+    assert credential_list.json()[0]["status"] == "active"
+    assert "token" not in credential_list.json()[0] and "secret_hash" not in credential_list.json()[0]
     token = body.pop("token")
     agent_headers = {"Authorization": f"Bearer {token}"}
     endpoint = f"/api/v1/workspaces/{workspace}/agent-runtime/agents/{agent['id']}/tasks/{task_id}/actions"
@@ -208,6 +235,10 @@ def test_task_scoped_agent_credential_runs_through_gateway_and_is_revocable(clie
     revocation = client.post(f"/api/v1/workspaces/{workspace}/agents/{agent['id']}/tasks/{task_id}/credentials/{body['credential_id']}/revoke",
         headers={"X-CSRF-Token": client.csrf})
     assert revocation.status_code == 200 and revocation.json()["status"] == "revoked"
+    credential_list = client.get(
+        f"/api/v1/workspaces/{workspace}/agents/{agent['id']}/tasks/{task_id}/credentials",
+        headers={"X-Watchtower-Workspace": workspace})
+    assert credential_list.status_code == 200 and credential_list.json()[0]["status"] == "revoked"
     assert action("write", "allowed.txt", "after revocation").status_code == 401
 
     expiring = client.post(f"/api/v1/workspaces/{workspace}/agents/{agent['id']}/tasks/{task_id}/credentials",
@@ -227,6 +258,10 @@ def test_task_scoped_agent_credential_runs_through_gateway_and_is_revocable(clie
 
 def test_metrics_and_early_access_are_private_api_only(client):
     headers = {"X-Watchtower-Workspace": client.workspace_id}
+    metrics = client.get(f"/api/v1/workspaces/{client.workspace_id}/metrics", headers=headers)
+    assert metrics.status_code == 200
+    assert metrics.json()["pending_reviews"] == 0
+    assert metrics.json()["review_requests"] == 0
     before=client.get("/api/product-metrics", headers=headers).json()["runtime_actions_attempted"]
     response=client.post("/api/early-access",json={"name":"Ada", "email":"ada@example.com", "company":"Example", "ai_use_case":"Testing AI agents"})
     assert response.status_code==200 and response.json()["status"]=="received"

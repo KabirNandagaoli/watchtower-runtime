@@ -2,44 +2,53 @@
 
 Assessment date: 2026-12-10
 
-This assessment uses `docs/WATCHTOWER_PRODUCT_SPECIFICATION.md` as product authority and `docs/architecture.md` plus `docs/phase1-deployment.md` as the technical description. It covers the initial Developer Beta definition of done: onboarding, isolated workspaces, agent/task/policy setup, real ALLOW/BLOCK/REVIEW enforcement, attributable audit, and a developer connection path.
+This assessment uses `docs/WATCHTOWER_PRODUCT_SPECIFICATION.md` as product authority and `docs/architecture.md` plus `docs/phase1-deployment.md` as the technical description. It covers invitation onboarding, isolated workspaces, agent/task/policy setup, real ALLOW/BLOCK/REVIEW enforcement, attributable audit, and the external developer connection path.
 
 ## Status
 
-The core server-side workflow is functional: a public landing page, invitation-verified account registration, login/logout, workspace creation and selection, persistent agent/task/policy versions, task-scoped file runtime, review request with owner/admin decision, exact single-use approval, and audit records. A minimal TypeScript SDK now uses independent bearer credentials bound to one workspace/agent/task and routes actions through the existing gateway. A manually exercised browser journey covered sign-in, workspace creation, agent/task/policy configuration, allowed execution, denied traversal, review pause, approval, explicit resubmission, invitation verification, and return login. The public page and static stylesheet were checked; `frontend/style.css` has no changes from checkpoint `40649d9`.
+The local Developer Beta product experience is implemented across the public site and authenticated app. The public landing page links to functional invitation-based sign-in, authentication errors/loading states, password recovery, and verified invitation flows. The app includes overview, workspace, member, agent, task, policy, Security Lab, approval, audit, credential, developer documentation, and settings views. Dashboard decision totals come from persisted workspace metrics. Credential issuance uses a styled dialog and shows the raw secret once; listing and revocation use real APIs. The Security Lab uses the live execution gateway; it does not simulate decisions.
 
-Verification after SDK integration: **23 PostgreSQL-backed tests passed, 1 optional Python-browser test module skipped** because Python Playwright is not installed. SDK tests: **3 passed**. TypeScript strict build passed. Node Playwright browser regression: **1 passed** on the disposable local service. Alembic reports `0004_agent_credentials (head)`. `frontend/style.css` remains unchanged from checkpoint `40649d9`. Process execution remains disabled. No OS sandbox is provided or claimed.
+The server-side workflow remains FastAPI, PostgreSQL, and `ControlledRuntime`. Task-scoped file operations use current persisted policy versions and are revalidated before dispatch. Independent agent credentials are scoped to one workspace/agent/task. Human approval is attributed, one-time, exact-operation-bound, policy-version-checked, and requires explicit resubmission. Arbitrary process execution stays disabled.
 
-The workflow is not yet a production-ready external beta. The exact remaining work is below.
+## Verification
+
+- PostgreSQL-backed Python suite: **24 passed, 1 skipped**. The optional Python invitation-mail/browser module was skipped because its separate Python Playwright/mail environment is not configured.
+- Node Playwright browser regression: **1 passed** on a disposable local PostgreSQL clone, exercising invalid/successful login, browser back/forward, workspace create/cancel/switch, agent/task/policy setup, live ALLOW/BLOCK/REVIEW, approval and exact resubmission, audit search, credential issuance and post-revocation denial, logout, logo navigation, and mobile navigation.
+- SDK tests: **3 passed**.
+- TypeScript compilation, Python compilation, frontend JavaScript syntax, and `git diff --check`: passed.
+- Alembic current: `0004_agent_credentials (head)`.
+- Screenshots were captured for the public homepage, dashboard, Agents, Policies, and Security Lab in the local review artifact folder.
+
+Test data was created in separately cloned databases. The existing `watchtower_phase1_test` database was not used as a destructive target. No deployment or SDK publication occurred.
 
 ## Remaining work and estimate
 
 | Priority | Work | Estimate | Dependency / exit evidence |
 | --- | --- | ---: | --- |
-| P0 | Provision a staging/production PostgreSQL instance, separate migration and restricted runtime roles, TLS, network rules, secret storage, and apply migrations in a rehearsal | 0.5–1.5 engineering days plus provider setup | Operator chooses hosting/provider and supplies access; demonstrate `NOBYPASSRLS`, non-owner runtime role, `alembic current`, migration/rollback plan |
-| P0 | Configure a real SMTP sender/domain, STARTTLS credentials, deliverability records, and verify invite/reset links on the public HTTPS origin | 0.5–1 day plus DNS/provider propagation | SMTP account and DNS access; verify delivery and link host without logging tokens |
-| P0 | Define PostgreSQL backup retention, encryption, RPO/RTO, alerting, and execute a restore drill | 1–2 days plus database provider | Provisioned DB and backup destination; attach restore evidence and access-control policy |
-| P1 | Automate invitation registration/verification in the browser suite using a dedicated mail sink | 0.5–1 day | Main Node browser suite passed; invitation test requires private test-mail setup and is not yet run |
-| P1 | Publish/provenance the TypeScript SDK and exercise it from an external agent project | 0.5–1.5 days | SDK, task-scoped credentials, and quickstart are implemented; package registry and artifact signing are not configured |
-| P1 | Operate reconciliation and pending-review expiry jobs with alerts, retention, and runbook; rehearse ambiguous outcomes | 0.5–1 day | Scheduler/operations platform; endpoint currently requires authorized manual invocation and conservatively never retries |
-| P1 | Run staging security/release exercise and publish final release report | 0.5–1 day | Completion of staging, mail, browser automation, and restore drill |
+| P0 | Provision staging/production PostgreSQL, separate migration and restricted runtime roles, TLS, network controls, secret storage, and rehearse migrations | 0.5–1.5 engineering days plus provider setup | Provider selection; demonstrate `NOBYPASSRLS`, non-owner runtime role, migration status, and recovery plan |
+| P0 | Configure verified SMTP sender/domain and test invitation, verification, and reset links on the public HTTPS origin | 0.5–1 day plus DNS/provider propagation | SMTP account and DNS access; confirm delivery without logging tokens |
+| P0 | Define backup retention, encryption, RPO/RTO, alerting, and perform a restore drill | 1–2 days plus database provider | Backup target and database; record restore evidence |
+| P1 | Add automated browser invitation acceptance and email verification against a dedicated test mail sink | 0.5–1 day | Test mail sink and one-time link extraction; existing Python auth tests cover the mail protocol flow |
+| P1 | Publish and provenance the TypeScript SDK, then consume it from a separate external agent project | 0.5–1.5 days | Registry, signing/provenance process, and external integration project |
+| P1 | Schedule reconciliation and pending-review expiry with alerts and an operator runbook | 0.5–1 day | Scheduler/operations platform; current reconciliation endpoint is deliberately manual and never retries uncertain work |
+| P1 | Complete staging security review and release exercise | 0.5–1 day | Staging, mail, backup restore, production-equivalent role tests, and release owner sign-off |
 
-Estimated remaining engineering effort is **4–9 days**, plus external provider provisioning and DNS delays. The TypeScript SDK, task-scoped credential endpoints, and quickstart are implemented. Distribution, invitation-browser testing, production infrastructure, and operational rehearsals remain.
+Estimated remaining engineering effort is **4–9 days**, plus external provider provisioning and DNS delays.
 
 ## Product-scope boundaries
 
-- REVIEW now persists pending requests and supports owner/admin approval or rejection. Approval is attributed, exact-operation-bound, policy-version-checked, single-use, and requires explicit resubmission. It is not durable policy expansion; the approved action does not silently execute.
-- Stale pending attempts are reconciled to `OUTCOME_UNKNOWN`, without retry or inferred success. This is a manual operation pending an operational scheduler and alerting.
-- Runtime supports task-scoped file operations. Process execution remains disabled pending a separately provisioned sandbox.
-- Dynamic execution graphs, delegation, permission expansion, and process sandboxing are not part of this milestone.
-- The Node Playwright suite passed one complete browser workflow against the local disposable service. Automated invitation verification remains unrun; the optional Python browser module skipped because Python Playwright is unavailable.
+- REVIEW creates durable pending requests. An authorized human may approve or reject an exact operation; approval alone never executes it.
+- Pending dispatches reconcile to `OUTCOME_UNKNOWN` without retry or inferred success. Reconciliation is not scheduled automatically.
+- Runtime supports task-scoped file reads and writes. Process execution remains disabled; file mediation is not OS-level isolation.
+- Dynamic execution graphs, delegated agents, durable permission expansion, and process sandboxing are outside this milestone.
+- Credential rotation is currently manual. The raw credential is not recoverable after issuance.
 
 ## Production blockers
 
-`render.yaml` defines a free web-service plan and declares deployment secrets as unsynchronized values. It does not provision a database, managed backup policy, mail provider, custom domain, or recovery procedure. `/healthz` verifies database connectivity only (`SELECT 1`); it does not check SMTP delivery or external dependencies. No production environment, credentials, domain, SMTP account, or backup target were provided, and no deployment was performed.
+`render.yaml` defines a free web-service plan and unsynchronized deployment secrets. It does not provision a database, managed backups, mail provider, custom domain, or recovery procedure. `/healthz` verifies database connectivity only; it does not check SMTP or scheduler health. No production environment, credentials, domain, SMTP account, or backup target were provided, and no deployment was performed.
 
-Before inviting external users, the release owner must select the hosting/database/mail providers, configure production secrets out of band, verify the runtime database role cannot bypass RLS, apply Alembic migrations as a separate migration identity, and pass the restore and email-delivery rehearsals. Keep the public landing route unauthenticated and retain the current stylesheet and design.
+Before external invitations, select the hosting/database/mail providers, configure production secrets out of band, verify the runtime role cannot bypass RLS, apply Alembic migrations using a separate migration identity, and pass mail-delivery and restore rehearsals. Keep arbitrary process execution disabled until a separately provisioned sandbox is implemented and tested.
 
 ## Release recommendation
 
-Proceed next with SDK distribution and staging infrastructure. Do not describe Watchtower as an OS sandbox or as protecting operations that execute outside its gateway. Production availability, real mail delivery, operational recovery, invitation-browser testing, and public package distribution remain unverified.
+The local Developer Beta experience and core integration are ready for a controlled staging exercise. External production release remains blocked on production infrastructure, verified mail, security-role validation, backup/restore evidence, operational monitoring, and release-owner approval.

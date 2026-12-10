@@ -1,19 +1,22 @@
 # Browser regression suite
 
-The Node Playwright suite covers public landing/authentication, dashboard rendering, workspace create/select, agent creation, policy versions, Security Lab navigation, ALLOW/BLOCK/REVIEW runtime paths, human approval/resubmission, activity logs, logout and return login.
+The Node Playwright suite exercises the real Watchtower UI against an isolated local PostgreSQL-backed service. It covers public logo and sign-in routes, invalid and successful authentication, dashboard data, browser history, workspace create/cancel/switch, agent and task creation, immutable policy versions, live gateway ALLOW/BLOCK/REVIEW results, human approval and exact resubmission, audit search, credential issuance and revocation, logout, and the mobile navigation drawer.
 
-Run only against a disposable local/staging-like instance and account. The test creates a workspace, agent, task, policies, and runtime files.
+Use a disposable PostgreSQL clone and a seeded owner account. The complete backend test suite creates `phase1-owner@example.com` / `owner-password-long-enough` in its configured test database. Never point this suite at production or a database containing user data. The browser test creates workspaces, agents, tasks, policies, credentials, audit rows, and runtime files.
 
 ```bash
-npm ci --prefix tests/e2e
-npm --prefix tests/e2e exec -- playwright install chromium
-WATCHTOWER_E2E_BASE_URL=http://127.0.0.1:8000 \
-WATCHTOWER_E2E_OWNER_EMAIL=beta-test-owner@example.com \
-WATCHTOWER_E2E_OWNER_PASSWORD='provided-through-a-private-test-environment' \
-WATCHTOWER_E2E_INITIAL_WORKSPACE_ID='<seeded-test-workspace-id>' \
-node --test tests/e2e/browser-regression.test.mjs
+export WATCHTOWER_E2E_BASE_URL=http://127.0.0.1:8001
+export WATCHTOWER_E2E_OWNER_EMAIL=phase1-owner@example.com
+export WATCHTOWER_E2E_OWNER_PASSWORD='owner-password-long-enough'
+# Optional if the disposable database has not yet completed owner bootstrap:
+export WATCHTOWER_E2E_BOOTSTRAP_TOKEN='private-local-test-token'
+export CHROME_PATH='/path/to/chromium'
+export WATCHTOWER_E2E_SCREENSHOT_HOME=/tmp/watchtower-home.png
+export WATCHTOWER_E2E_SCREENSHOT_DASHBOARD=/tmp/watchtower-dashboard.png
+export WATCHTOWER_E2E_SCREENSHOT_AGENTS=/tmp/watchtower-agents.png
+export WATCHTOWER_E2E_SCREENSHOT_POLICIES=/tmp/watchtower-policies.png
+export WATCHTOWER_E2E_SCREENSHOT_LAB=/tmp/watchtower-security-lab.png
+NODE_PATH=/path/to/playwright/node_modules node --test tests/e2e/browser-regression.test.mjs
 ```
 
-`WATCHTOWER_E2E_INITIAL_WORKSPACE_ID` must be an active workspace the test owner can select; Playwright seeds it into browser local storage before authentication. The browser flow then creates and switches to another workspace. Keep test credentials in a private test environment, never source control or CI logs. The suite does not use or require production credentials.
-
-An optional Python invitation-registration test remains in `test_beta_browser.py`; it requires `requirements-browser.txt`, Chromium, and a dedicated test mailbox with one-time invitation and verification URLs. It is not part of the Node suite and must not be represented as run unless those inputs are configured.
+The optional bootstrap token must match the hash configured on the isolated test service. Once bootstrap has been completed, it returns the expected conflict and the test proceeds to sign in. Keep test credentials in a private environment, never source control or CI logs. Invitation registration via SMTP is covered separately and still needs a dedicated test-mail browser flow.

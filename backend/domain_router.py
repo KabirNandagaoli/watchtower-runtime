@@ -38,12 +38,12 @@ def _safe_audit_target(value: str) -> str:
     return value
 
 
-def _agent_json(agent: AgentRecord, task: Task) -> dict[str, Any]:
-    authority = task.authority_context
+def _agent_json(agent: AgentRecord, task: Task | None) -> dict[str, Any]:
+    authority = task.authority_context if task else {}
     return {
         "id": str(agent.id), "workspace_id": str(agent.workspace_id), "name": agent.name,
         "purpose": agent.purpose, "model": agent.model, "framework": agent.framework,
-        "task": task.description, "task_id": str(task.id), "status": agent.status,
+        "task": task.description if task else "", "task_id": str(task.id) if task else None, "status": agent.status,
         "tools": authority.get("tools", []), "data": authority.get("data", []),
         "permissions": authority.get("permissions", []), "limits": authority.get("limits", {}),
         "allowed_paths": authority.get("allowed_paths", []),
@@ -117,10 +117,14 @@ def _create_review_request(db: Session, *, workspace_id: UUID, review_event: Aud
 def list_agents(workspace_id: UUID, principal: Principal = Depends(get_current_principal),
                 db: Session = Depends(get_db)):
     require_workspace(db, principal, workspace_id, "agent:read")
-    rows = db.execute(select(AgentRecord, Task).join(Task, (Task.workspace_id == AgentRecord.workspace_id)
-                    & (Task.agent_id == AgentRecord.id)).where(AgentRecord.workspace_id == workspace_id,
-                    Task.status == "active").order_by(AgentRecord.created_at)).all()
-    return [_agent_json(agent, task) for agent, task in rows]
+    agents = db.scalars(select(AgentRecord).where(AgentRecord.workspace_id == workspace_id)
+                        .order_by(AgentRecord.created_at)).all()
+    tasks = db.scalars(select(Task).where(Task.workspace_id == workspace_id, Task.status == "active")
+                       .order_by(Task.created_at)).all()
+    primary_task_by_agent: dict[UUID, Task] = {}
+    for task in tasks:
+        primary_task_by_agent.setdefault(task.agent_id, task)
+    return [_agent_json(agent, primary_task_by_agent.get(agent.id)) for agent in agents]
 
 
 @router.post("/agents", status_code=201)
@@ -384,6 +388,27 @@ def agent_runtime_action(workspace_id: UUID, agent_id: UUID, task_id: UUID, payl
     if f"runtime:{payload.operation}" not in principal.scopes:
         raise HTTPException(status_code=403, detail="Agent credential does not grant this operation")
     return _runtime_action_core(workspace_id, payload, principal, db)
+
+
+@router.get("/agents/{agent_id}/tasks/{task_id}/credentials")
+def list_agent_credentials(workspace_id: UUID, agent_id: UUID, task_id: UUID,
+                           principal: Principal = Depends(get_current_principal), db: Session = Depends(get_db)):
+    """List credential metadata for workspace administrators; never return token material."""
+    require_workspace(db, principal, workspace_id, "agent:manage")
+    rows = db.scalars(select(AgentCredential).where(
+        AgentCredential.workspace_id == workspace_id,
+        AgentCredential.agent_id == agent_id,
+        AgentCredential.task_id == task_id,
+    ).order_by(AgentCredential.created_at.desc())).all()
+    now = datetime.now(timezone.utc)
+    return [{
+        "id": str(row.id), "name": row.name, "scopes": row.scopes,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "expires_at": row.expires_at.isoformat() if row.expires_at else None,
+        "last_used_at": row.last_used_at.isoformat() if row.last_used_at else None,
+        "revoked_at": row.revoked_at.isoformat() if row.revoked_at else None,
+        "status": "revoked" if row.revoked_at else "expired" if row.expires_at and row.expires_at <= now else "active",
+    } for row in rows]
 
 
 @router.post("/agents/{agent_id}/tasks/{task_id}/credentials", status_code=201)
@@ -657,8 +682,14 @@ def workspace_metrics(workspace_id: UUID, principal: Principal = Depends(get_cur
     blocked = db.scalar(select(func.count()).select_from(AuditEvent).where(
         AuditEvent.workspace_id == workspace_id, AuditEvent.event_type == "runtime.authorization",
         AuditEvent.decision == "BLOCK")) or 0
+    review_requests = db.scalar(select(func.count()).select_from(AuditEvent).where(
+        AuditEvent.workspace_id == workspace_id, AuditEvent.event_type == "authorization.review_requested")) or 0
+    pending_reviews = db.scalar(select(func.count()).select_from(ReviewRequest).where(
+        ReviewRequest.workspace_id == workspace_id, ReviewRequest.status == "pending",
+        ReviewRequest.expires_at > datetime.now(timezone.utc))) or 0
     return {"agents_created": agents, "runtime_actions_attempted": actions,
-            "actions_allowed": allowed, "actions_blocked": blocked}
+            "actions_allowed": allowed, "actions_blocked": blocked,
+            "review_requests": review_requests, "pending_reviews": pending_reviews}
 
 
 @router.get("/authorization/reviews")
