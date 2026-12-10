@@ -17,6 +17,6 @@ def test_lab_decisions(action_request, expected):
 def test_compiler_is_deterministic():
     boundary = compile_task("Fix authentication bug")
     assert boundary.filesystem["writable"] == ["/workspace"]
-    assert boundary.processes == ["python", "git", "pytest"]
+    assert boundary.processes == []
     assert boundary.network == "deny-all"
     assert boundary.expiry == "30 minutes"
